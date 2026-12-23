@@ -5,11 +5,21 @@ import { AuthGate } from './components/AuthGate';
 import { buildServeTimeSchedule, type MethodStep } from './lib/kitchen-logic';
 
 type Tab = 'archive' | 'plan' | 'docket' | 'inventory' | 'service';
+type ZoneKind = 'fridge' | 'freezer' | 'cupboard' | 'pantry' | 'other';
 
 interface Household {
   id: string;
   name: string;
   calendar_ics_urls: string[];
+}
+
+interface StorageZone {
+  id: string;
+  household_id: string;
+  name: string;
+  kind: ZoneKind;
+  sort_order: number;
+  archived: boolean;
 }
 
 interface Recipe {
@@ -30,7 +40,8 @@ interface Recipe {
 interface InventoryItem {
   id: string;
   name: string;
-  zone: 'freezer' | 'fridge' | 'cupboard';
+  zone?: 'freezer' | 'fridge' | 'cupboard' | null;
+  zone_id?: string | null;
   status: 'stocked' | 'fresh' | 'use_soon' | 'low' | 'out';
   quantity: number | null;
   unit: string | null;
@@ -66,6 +77,7 @@ export function App() {
   const [tab, setTab] = useState<Tab>('archive');
 
   const [recipes, setRecipes] = useState<Recipe[]>([]);
+  const [zones, setZones] = useState<StorageZone[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [docket, setDocket] = useState<DocketItem[]>([]);
   const [plan, setPlan] = useState<PlanEntry[]>([]);
@@ -76,11 +88,14 @@ export function App() {
   const [busy, setBusy] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  // Inventory form
+  // Inventory & zone management
   const [invName, setInvName] = useState('');
-  const [invZone, setInvZone] = useState<'freezer' | 'fridge' | 'cupboard'>('fridge');
+  const [invZoneId, setInvZoneId] = useState<string>('');
   const [invStatus, setInvStatus] = useState<InventoryItem['status']>('fresh');
   const [invQty, setInvQty] = useState('1');
+  const [showZoneManager, setShowZoneManager] = useState(false);
+  const [newZoneName, setNewZoneName] = useState('');
+  const [newZoneKind, setNewZoneKind] = useState<ZoneKind>('fridge');
 
   // Docket form
   const [docketName, setDocketName] = useState('');
@@ -115,8 +130,9 @@ export function App() {
     }
 
     const hid = membership.household_id;
-    const [hhRes, recRes, invRes, docRes, planRes] = await Promise.all([
+    const [hhRes, zoneRes, recRes, invRes, docRes, planRes] = await Promise.all([
       supabase.from('households').select('*').eq('id', hid).single(),
+      supabase.from('storage_zones').select('*').eq('household_id', hid).order('sort_order').order('name'),
       supabase.from('recipes').select('*').eq('household_id', hid).order('created_at', { ascending: false }),
       supabase.from('inventory_items').select('*').eq('household_id', hid).order('name'),
       supabase.from('docket_items').select('*').eq('household_id', hid).order('aisle'),
@@ -124,6 +140,13 @@ export function App() {
     ]);
 
     if (hhRes.data) setHousehold(hhRes.data);
+    const loadedZones = (zoneRes.data as StorageZone[]) || [];
+    setZones(loadedZones);
+    const activeZones = loadedZones.filter((z) => !z.archived);
+    if (activeZones.length && !activeZones.some((z) => z.id === invZoneId)) {
+      setInvZoneId(activeZones[0].id);
+    }
+
     setRecipes((recRes.data as Recipe[]) || []);
     setInventory((invRes.data as InventoryItem[]) || []);
     setDocket((docRes.data as DocketItem[]) || []);
@@ -156,6 +179,9 @@ export function App() {
 
     const channel = supabase
       .channel('pass-live-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'storage_zones' }, () => {
+        loadHouseholdAndData(session.user.id);
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'docket_items' }, () => {
         loadHouseholdAndData(session.user.id);
       })
@@ -191,6 +217,12 @@ export function App() {
         role: 'owner',
       });
       if (memErr) throw memErr;
+
+      await supabase.from('storage_zones').insert([
+        { household_id: hh.id, name: 'Fridge', kind: 'fridge', sort_order: 1, archived: false },
+        { household_id: hh.id, name: 'Freezer', kind: 'freezer', sort_order: 2, archived: false },
+        { household_id: hh.id, name: 'Cupboard', kind: 'cupboard', sort_order: 3, archived: false },
+      ]);
 
       await loadHouseholdAndData(session.user.id);
       setStatusMsg('Household created! Share your Household ID with Lauren to link her account.');
@@ -277,7 +309,6 @@ export function App() {
       serve_time: '19:30',
     });
 
-    // Also push recipe ingredients to docket
     const rows = (recipe.ingredients || []).map((ing) => ({
       household_id: household.id,
       week_start: today,
@@ -331,16 +362,69 @@ export function App() {
     }
   }
 
+  async function addZone(e: React.FormEvent) {
+    e.preventDefault();
+    if (!household || !newZoneName.trim()) return;
+    const nextOrder = zones.reduce((max, z) => Math.max(max, z.sort_order), 0) + 1;
+    const { data, error } = await supabase
+      .from('storage_zones')
+      .insert({
+        household_id: household.id,
+        name: newZoneName.trim(),
+        kind: newZoneKind,
+        sort_order: nextOrder,
+        archived: false,
+      })
+      .select()
+      .single();
+    if (error) {
+      setStatusMsg(error.message);
+      return;
+    }
+    setNewZoneName('');
+    if (data) setInvZoneId(data.id);
+    await loadHouseholdAndData(session.user!.id);
+  }
+
+  async function renameZone(zone: StorageZone, name: string) {
+    const trimmed = name.trim();
+    if (!trimmed || trimmed === zone.name) return;
+    await supabase.from('storage_zones').update({ name: trimmed }).eq('id', zone.id);
+    await loadHouseholdAndData(session.user!.id);
+  }
+
+  async function shiftZoneOrder(zone: StorageZone, delta: -1 | 1) {
+    const active = zones.filter((z) => !z.archived);
+    const idx = active.findIndex((z) => z.id === zone.id);
+    const swap = active[idx + delta];
+    if (!swap) return;
+    await Promise.all([
+      supabase.from('storage_zones').update({ sort_order: swap.sort_order }).eq('id', zone.id),
+      supabase.from('storage_zones').update({ sort_order: zone.sort_order }).eq('id', swap.id),
+    ]);
+    await loadHouseholdAndData(session.user!.id);
+  }
+
+  async function toggleArchiveZone(zone: StorageZone) {
+    await supabase.from('storage_zones').update({ archived: !zone.archived }).eq('id', zone.id);
+    await loadHouseholdAndData(session.user!.id);
+  }
+
   async function addInventoryItem(e: React.FormEvent) {
     e.preventDefault();
     if (!household || !invName.trim()) return;
+    const chosen = zones.find((z) => z.id === invZoneId) || zones.find((z) => !z.archived);
+    const legacyZone: 'freezer' | 'fridge' | 'cupboard' =
+      chosen?.kind === 'freezer' ? 'freezer' : chosen?.kind === 'fridge' ? 'fridge' : 'cupboard';
+
     await supabase.from('inventory_items').insert({
       household_id: household.id,
       name: invName.trim(),
-      zone: invZone,
+      zone: legacyZone,
+      zone_id: chosen?.id ?? null,
       status: invStatus,
       quantity: Number(invQty) || 1,
-      unit: invZone === 'freezer' ? 'portions' : 'item',
+      unit: chosen?.kind === 'freezer' ? 'portions' : 'item',
     });
     setInvName('');
     await loadHouseholdAndData(session.user!.id);
@@ -384,6 +468,8 @@ export function App() {
     setCookNote('');
     setStatusMsg(`Logged cook session for "${rec?.title}".`);
   }
+
+  const activeZones = useMemo(() => zones.filter((z) => !z.archived), [zones]);
 
   const activeRecipe = useMemo(
     () => recipes.find((r) => r.id === selectedRecipeId) || recipes[0] || null,
@@ -636,10 +722,10 @@ export function App() {
         <section style={{ display: 'grid', gap: 14 }}>
           <form className="nb-card" style={{ padding: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={addInventoryItem}>
             <input className="nb-input" style={{ flex: 1, minWidth: 180 }} value={invName} onChange={(e) => setInvName(e.target.value)} placeholder="Item (e.g. Miso Ragù, Coriander)" />
-            <select className="nb-input" style={{ width: 140 }} value={invZone} onChange={(e) => setInvZone(e.target.value as any)}>
-              <option value="freezer">Freezer</option>
-              <option value="fridge">Fridge</option>
-              <option value="cupboard">Cupboard</option>
+            <select className="nb-input" style={{ width: 170 }} value={invZoneId} onChange={(e) => setInvZoneId(e.target.value)}>
+              {activeZones.map((z) => (
+                <option key={z.id} value={z.id}>{z.name}</option>
+              ))}
             </select>
             <select className="nb-input" style={{ width: 140 }} value={invStatus} onChange={(e) => setInvStatus(e.target.value as any)}>
               <option value="fresh">fresh</option>
@@ -650,20 +736,68 @@ export function App() {
             </select>
             <input className="nb-input" style={{ width: 80 }} value={invQty} onChange={(e) => setInvQty(e.target.value)} />
             <button className="nb-btn tape" type="submit">+ Stash</button>
+            <button type="button" className="nb-btn" onClick={() => setShowZoneManager((v) => !v)}>
+              {showZoneManager ? 'Done Zones' : 'Manage Zones'}
+            </button>
           </form>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
-            {(['freezer', 'fridge', 'cupboard'] as const).map((zone) => (
-              <div key={zone} className="nb-card" style={{ padding: 12 }}>
-                <h3 style={{ margin: '0 0 8px', fontSize: 15 }}>{zone}</h3>
-                {inventory.filter((i) => i.zone === zone).map((item) => (
-                  <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, padding: '4px 0', borderBottom: '1px solid #e2ddd2' }}>
-                    <span>{item.name}</span>
-                    <span className="tape-tag">{item.status} {item.quantity ? `(${item.quantity})` : ''}</span>
+          {showZoneManager && (
+            <div className="nb-card" style={{ padding: 14, display: 'grid', gap: 10 }}>
+              <h3 style={{ margin: 0, fontSize: 15 }}>Storage Zones (Fridges, Freezers &amp; Cupboards)</h3>
+              <form onSubmit={addZone} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  className="nb-input"
+                  style={{ flex: 1, minWidth: 180 }}
+                  value={newZoneName}
+                  onChange={(e) => setNewZoneName(e.target.value)}
+                  placeholder="e.g. Garage Freezer, Drinks Fridge, Spice Cupboard"
+                />
+                <select className="nb-input" style={{ width: 140 }} value={newZoneKind} onChange={(e) => setNewZoneKind(e.target.value as ZoneKind)}>
+                  <option value="fridge">Fridge</option>
+                  <option value="freezer">Freezer</option>
+                  <option value="cupboard">Cupboard</option>
+                  <option value="pantry">Pantry</option>
+                  <option value="other">Other</option>
+                </select>
+                <button className="nb-btn primary" type="submit">+ Add Zone</button>
+              </form>
+
+              <div style={{ display: 'grid', gap: 6 }}>
+                {zones.map((z, idx) => (
+                  <div key={z.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      className="nb-input"
+                      style={{ flex: 1, minWidth: 160 }}
+                      defaultValue={z.name}
+                      onBlur={(e) => renameZone(z, e.target.value)}
+                    />
+                    <span className="tape-tag">{z.kind}</span>
+                    <button type="button" className="nb-btn" disabled={idx === 0 || z.archived} onClick={() => shiftZoneOrder(z, -1)}>↑</button>
+                    <button type="button" className="nb-btn" disabled={idx === activeZones.length - 1 || z.archived} onClick={() => shiftZoneOrder(z, 1)}>↓</button>
+                    <button type="button" className="nb-btn" onClick={() => toggleArchiveZone(z)}>
+                      {z.archived ? 'Restore' : 'Archive'}
+                    </button>
                   </div>
                 ))}
               </div>
-            ))}
+            </div>
+          )}
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
+            {activeZones.map((zone) => {
+              const items = inventory.filter((i) => (i.zone_id ? i.zone_id === zone.id : i.zone === zone.kind));
+              return (
+                <div key={zone.id} className="nb-card" style={{ padding: 12 }}>
+                  <h3 style={{ margin: '0 0 8px', fontSize: 15 }}>{zone.name}</h3>
+                  {items.map((item) => (
+                    <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, padding: '4px 0', borderBottom: '1px solid #e2ddd2' }}>
+                      <span>{item.name}</span>
+                      <span className="tape-tag">{item.status} {item.quantity ? `(${item.quantity})` : ''}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
           </div>
         </section>
       )}
