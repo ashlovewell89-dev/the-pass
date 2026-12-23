@@ -1,0 +1,22 @@
+{
+  "name": "THE PASS — Kitchen Operating System",
+  "short_name": "THE PASS",
+  "description": "Structured recipe archive, Cook's Log, 3-zone inventory, and multi-stream meal planner.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F4F1EA",
+  "theme_color": "#181816",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

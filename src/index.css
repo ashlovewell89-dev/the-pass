@@ -1,0 +1,103 @@
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap');
+
+:root {
+  --paper: #F4F1EA;
+  --paper-card: #FAF8F4;
+  --ink: #181816;
+  --muted: #5C5A54;
+  --tape: #5C8A62;
+  --tape-soft: #DCE8DE;
+  --docket-red: #C83E2B;
+  --border: 1.5px solid #181816;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: 'IBM Plex Mono', monospace;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, .stamped {
+  font-family: 'Space Grotesk', sans-serif;
+  text-transform: uppercase;
+  letter-spacing: -0.02em;
+}
+
+.nb-card {
+  background: var(--paper-card);
+  border: var(--border);
+  box-shadow: 2px 2px 0 #181816;
+}
+
+.nb-btn {
+  font-family: 'IBM Plex Mono', monospace;
+  font-weight: 600;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: var(--paper-card);
+  color: var(--ink);
+  border: var(--border);
+  box-shadow: 2px 2px 0 #181816;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+
+.nb-btn:active {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0 #181816;
+}
+
+.nb-btn.primary {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.nb-btn.tape {
+  background: var(--tape);
+  color: #fff;
+}
+
+.tape-tag {
+  display: inline-block;
+  background: var(--tape-soft);
+  color: #1E3B23;
+  border: 1px solid #181816;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  transform: rotate(-1.5deg);
+}
+
+.nb-input {
+  width: 100%;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 13px;
+  background: #fff;
+  color: var(--ink);
+  border: var(--border);
+  padding: 9px 11px;
+}
+
+.dot-grid {
+  background-image: radial-gradient(#b8b2a6 1px, transparent 1px);
+  background-size: 14px 14px;
+}
+
+.docket {
+  background: #FFFDF9;
+  border: var(--border);
+  border-top: 6px dashed #181816;
+  padding: 16px;
+}
+
+.checked-strike {
+  text-decoration: line-through;
+  text-decoration-thickness: 2.5px;
+  text-decoration-color: var(--ink);
+  opacity: 0.55;
+}
