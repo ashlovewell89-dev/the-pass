@@ -6,3 +6,6 @@ Upload the contents of this ZIP to a private GitHub repository (`the-pass`), the
 - Environment variables:
   - `VITE_SUPABASE_URL`
   - `VITE_SUPABASE_PUBLISHABLE_KEY`
+
+
+Now to rebuild
