@@ -69,19 +69,54 @@ interface PlanEntry {
   serve_time: string | null;
 }
 
-function formatLocalDateISO(offsetDays = 0): string {
-  const d = new Date();
-  d.setDate(d.getDate() + offsetDays);
+function toLocalISO(d: Date): string {
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
 
+function formatLocalDateISO(offsetDays = 0): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return toLocalISO(d);
+}
+
+function getMondayOfWeek(isoDate: string): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  const day = dt.getDay(); // 0 = Sun, 1 = Mon, ...
+  const diff = day === 0 ? -6 : 1 - day;
+  dt.setDate(dt.getDate() + diff);
+  return toLocalISO(dt);
+}
+
+function addDaysISO(isoDate: string, days: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, (d || 1) + days);
+  return toLocalISO(dt);
+}
+
+function getISOWeekInfo(isoDate: string): { week: number; year: number } {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  const dayNum = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(((dt.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return { week, year: dt.getUTCFullYear() };
+}
+
 function formatDayLabel(isoDate: string): string {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(y, (m || 1) - 1, d || 1);
   return dt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+function formatDayWithYear(isoDate: string): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 export function App() {
@@ -115,7 +150,9 @@ export function App() {
   const [selectedZoneFilter, setSelectedZoneFilter] = useState<string>('all');
   const [invSearch, setInvSearch] = useState('');
 
-  // Plan inline off-menu inputs keyed by date
+  // Plan week navigation & inline off-menu inputs
+  const todayISO = useMemo(() => formatLocalDateISO(0), []);
+  const [weekStartISO, setWeekStartISO] = useState<string>(() => getMondayOfWeek(formatLocalDateISO(0)));
   const [offMenuInputs, setOffMenuInputs] = useState<Record<string, string>>({});
   const [offMenuStreams, setOffMenuStreams] = useState<Record<string, PlanStream>>({});
 
@@ -128,6 +165,13 @@ export function App() {
   const [selectedRecipeId, setSelectedRecipeId] = useState<string>('');
   const [serveTime, setServeTime] = useState('19:30');
   const [cookNote, setCookNote] = useState('');
+
+  const upcomingDates = useMemo(
+    () => Array.from({ length: 7 }, (_, i) => addDaysISO(weekStartISO, i)),
+    [weekStartISO]
+  );
+
+  const weekInfo = useMemo(() => getISOWeekInfo(weekStartISO), [weekStartISO]);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -321,10 +365,10 @@ export function App() {
 
   async function addToPlan(recipe: Recipe, streamId: PlanStream) {
     if (!household) return;
-    const today = formatLocalDateISO(0);
+    const targetDate = upcomingDates.includes(todayISO) ? todayISO : upcomingDates[0];
     await supabase.from('meal_plan_entries').insert({
       household_id: household.id,
-      plan_date: today,
+      plan_date: targetDate,
       stream_id: streamId,
       recipe_id: recipe.id,
       portions: streamId === 'kids' ? 3 : 2,
@@ -333,7 +377,7 @@ export function App() {
 
     const rows = (recipe.ingredients || []).map((ing) => ({
       household_id: household.id,
-      week_start: today,
+      week_start: weekStartISO,
       name: ing.name,
       qty: ing.qty,
       unit: ing.unit,
@@ -343,62 +387,3 @@ export function App() {
       source: 'plan',
     }));
     if (rows.length) await supabase.from('docket_items').insert(rows);
-
-    await loadHouseholdAndData(session.user!.id);
-    setStatusMsg(`Added "${recipe.title}" (${streamId.toUpperCase()}) to plan & docket.`);
-  }
-
-  async function addOffMenuEntry(isoDate: string) {
-    if (!household) return;
-    const title = (offMenuInputs[isoDate] || '').trim();
-    if (!title) return;
-    const streamId = offMenuStreams[isoDate] || 'shared';
-
-    const { error } = await supabase.from('meal_plan_entries').insert({
-      household_id: household.id,
-      plan_date: isoDate,
-      stream_id: streamId,
-      recipe_id: null,
-      off_menu_title: title,
-      portions: streamId === 'kids' ? 3 : 2,
-      is_leftover_chain: false,
-      serve_time: '19:30',
-    });
-
-    if (error) {
-      setStatusMsg(error.message);
-      return;
-    }
-    setOffMenuInputs((prev) => ({ ...prev, [isoDate]: '' }));
-    await loadHouseholdAndData(session.user!.id);
-    setStatusMsg(`Added "${title}" to ${formatDayLabel(isoDate)}.`);
-  }
-
-  async function removePlanEntry(entryId: string) {
-    await supabase.from('meal_plan_entries').delete().eq('id', entryId);
-    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
-  }
-
-  async function runDraftMyWeek() {
-    if (!household) return;
-    setBusy('Drafting your week with Gemini...');
-    try {
-      const dates = Array.from({ length: 7 }, (_, i) => formatLocalDateISO(i));
-      const { data, error } = await supabase.functions.invoke('draft-week', {
-        body: { weekDates: dates, recipes, inventory, calendarEvents: calEvents },
-      });
-      if (error) throw error;
-
-      const entries = (data?.days || []).map((d: any) => ({
-        household_id: household.id,
-        plan_date: d.plan_date,
-        stream_id: d.stream_id || 'shared',
-        recipe_id: d.recipe_id || null,
-        off_menu_title: d.off_menu_title || null,
-        portions: d.stream_id === 'kids' ? 3 : 2,
-        is_leftover_chain: Boolean(d.is_leftover_chain),
-      }));
-      if (entries.length) {
-        await supabase.from('meal_plan_entries').insert(entries);
-      }
-      await loadHouseholdAndData(session.user!.id);
