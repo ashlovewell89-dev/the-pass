@@ -36,6 +36,16 @@ interface Recipe {
   ingredients: Array<{ qty: number; unit: string; name: string; prep?: string; aisle: string; is_pantry: boolean }>;
   steps: MethodStep[];
   sketch_url: string | null;
+  equipment?: string[] | null;
+  tags?: string[] | null;
+}
+
+interface CookLog {
+  id: string;
+  recipe_id: string;
+  recipe_version: string | null;
+  notes: string | null;
+  created_at: string;
 }
 
 interface InventoryItem {
@@ -85,7 +95,7 @@ function formatLocalDateISO(offsetDays = 0): string {
 function getMondayOfWeek(isoDate: string): string {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(y, (m || 1) - 1, d || 1);
-  const day = dt.getDay(); // 0 = Sun, 1 = Mon, ...
+  const day = dt.getDay();
   const diff = day === 0 ? -6 : 1 - day;
   dt.setDate(dt.getDate() + diff);
   return toLocalISO(dt);
@@ -119,6 +129,11 @@ function formatDayWithYear(isoDate: string): string {
   return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
+function formatQty(qty: number): string {
+  if (!Number.isFinite(qty)) return '';
+  return Number.isInteger(qty) ? String(qty) : String(Math.round(qty * 10) / 10);
+}
+
 export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -128,14 +143,19 @@ export function App() {
   const [tab, setTab] = useState<Tab>('archive');
 
   const [recipes, setRecipes] = useState<Recipe[]>([]);
+  const [cookLogs, setCookLogs] = useState<CookLog[]>([]);
   const [zones, setZones] = useState<StorageZone[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [docket, setDocket] = useState<DocketItem[]>([]);
   const [plan, setPlan] = useState<PlanEntry[]>([]);
   const [calEvents, setCalEvents] = useState<Array<{ date: string; start_time: string; summary: string; impacts_dinner: boolean }>>([]);
 
-  // Quick capture & drafting states
+  // Capture & Archive states
   const [captureInput, setCaptureInput] = useState('');
+  const [archiveSearch, setArchiveSearch] = useState('');
+  const [viewingRecipe, setViewingRecipe] = useState<Recipe | null>(null);
+  const [viewPortions, setViewPortions] = useState<number>(2);
+  const [viewPlanDate, setViewPlanDate] = useState<string>(formatLocalDateISO(0));
   const [busy, setBusy] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -165,6 +185,7 @@ export function App() {
   const [selectedRecipeId, setSelectedRecipeId] = useState<string>('');
   const [serveTime, setServeTime] = useState('19:30');
   const [cookNote, setCookNote] = useState('');
+  const [doneSteps, setDoneSteps] = useState<Record<number, boolean>>({});
 
   const upcomingDates = useMemo(
     () => Array.from({ length: 7 }, (_, i) => addDaysISO(weekStartISO, i)),
@@ -196,13 +217,14 @@ export function App() {
     }
 
     const hid = membership.household_id;
-    const [hhRes, zoneRes, recRes, invRes, docRes, planRes] = await Promise.all([
+    const [hhRes, zoneRes, recRes, invRes, docRes, planRes, logRes] = await Promise.all([
       supabase.from('households').select('*').eq('id', hid).single(),
       supabase.from('storage_zones').select('*').eq('household_id', hid).order('sort_order').order('name'),
       supabase.from('recipes').select('*').eq('household_id', hid).order('created_at', { ascending: false }),
       supabase.from('inventory_items').select('*').eq('household_id', hid).order('name'),
-      supabase.from('docket_items').select('*').eq('household_id', hid).order('aisle'),
+      supabase.from('docket_items').select('*').eq('household_id', hid).order('aisle').order('name'),
       supabase.from('meal_plan_entries').select('*').eq('household_id', hid).order('plan_date'),
+      supabase.from('cook_logs').select('*').eq('household_id', hid).order('created_at', { ascending: false }),
     ]);
 
     if (hhRes.data) setHousehold(hhRes.data);
@@ -217,6 +239,7 @@ export function App() {
     setInventory((invRes.data as InventoryItem[]) || []);
     setDocket((docRes.data as DocketItem[]) || []);
     setPlan((planRes.data as PlanEntry[]) || []);
+    setCookLogs((logRes.data as CookLog[]) || []);
 
     if (recRes.data && recRes.data.length > 0 && !selectedRecipeId) {
       setSelectedRecipeId(recRes.data[0].id);
@@ -245,24 +268,22 @@ export function App() {
 
     const channel = supabase
       .channel('pass-live-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'storage_zones' }, () => {
-        loadHouseholdAndData(session.user.id);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'docket_items' }, () => {
-        loadHouseholdAndData(session.user.id);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'meal_plan_entries' }, () => {
-        loadHouseholdAndData(session.user.id);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_items' }, () => {
-        loadHouseholdAndData(session.user.id);
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'storage_zones' }, () => loadHouseholdAndData(session.user.id))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'docket_items' }, () => loadHouseholdAndData(session.user.id))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'meal_plan_entries' }, () => loadHouseholdAndData(session.user.id))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_items' }, () => loadHouseholdAndData(session.user.id))
       .subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
   }, [session?.user?.id]);
+
+  function openRecipe(r: Recipe) {
+    setViewingRecipe(r);
+    setViewPortions(r.base_portions || 2);
+    setViewPlanDate(upcomingDates.includes(todayISO) ? todayISO : upcomingDates[0]);
+  }
 
   async function createHousehold(e: React.FormEvent) {
     e.preventDefault();
@@ -291,7 +312,7 @@ export function App() {
       ]);
 
       await loadHouseholdAndData(session.user.id);
-      setStatusMsg('Household created! Share your Household ID with Lauren to link her account.');
+      setStatusMsg('Household created.');
     } catch (e: any) {
       setStatusMsg(e?.message || 'Could not create household');
     } finally {
@@ -331,13 +352,88 @@ export function App() {
 
       setCaptureInput('');
       setSelectedRecipeId(saved.id);
-      await loadHouseholdAndData(session.user!.id);
-      setStatusMsg(`Saved "${saved.title}". Tap SKETCH on the card to draw it.`);
+      await loadHouseholdAndData(session!.user.id);
+      setStatusMsg(`Saved "${saved.title}". Tap the card to view ingredients & method.`);
     } catch (e: any) {
       setStatusMsg(e?.message || 'Capture failed');
     } finally {
       setBusy(null);
     }
+  }
+
+  async function handleCapturePhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !household) return;
+
+    setBusy('Reading cookbook photo with Gemini...');
+    setStatusMsg(null);
+
+    try {
+      const { base64, mimeType } = await new Promise<{ base64: string; mimeType: string }>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read image file'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Invalid image file'));
+          img.onload = () => {
+            const maxDim = 1600;
+            const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(img.width * scale);
+            canvas.height = Math.round(img.height * scale);
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return reject(new Error('Canvas unavailable'));
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+            const [, rawBase64] = dataUrl.split(',');
+            resolve({ base64: rawBase64, mimeType: 'image/jpeg' });
+          };
+          img.src = String(reader.result);
+        };
+        reader.readAsDataURL(file);
+      });
+
+      const { data: parsed, error } = await supabase.functions.invoke('capture-recipe', {
+        body: { imageBase64: base64, mimeType },
+      });
+      if (error) throw error;
+
+      const { data: saved, error: insErr } = await supabase
+        .from('recipes')
+        .insert({
+          household_id: household.id,
+          title: parsed.title || 'Untitled Spec',
+          description: parsed.description || '',
+          source_url: null,
+          active_mins: parsed.active_mins || 20,
+          total_mins: parsed.total_mins || 35,
+          base_portions: parsed.base_portions || 2,
+          is_batch_cookable: Boolean(parsed.is_batch_cookable),
+          ingredients: parsed.ingredients || [],
+          steps: parsed.steps || [],
+        })
+        .select()
+        .single();
+      if (insErr) throw insErr;
+
+      setSelectedRecipeId(saved.id);
+      await loadHouseholdAndData(session!.user.id);
+      openRecipe(saved as Recipe);
+      setStatusMsg(`Saved "${saved.title}" from photo.`);
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Photo capture failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function deleteRecipe(recipeId: string) {
+    await supabase.from('recipes').delete().eq('id', recipeId);
+    setViewingRecipe(null);
+    if (selectedRecipeId === recipeId) setSelectedRecipeId('');
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+    setStatusMsg('Recipe deleted.');
   }
 
   async function generateSketch(recipe: Recipe) {
@@ -354,7 +450,7 @@ export function App() {
         },
       });
       if (error) throw error;
-      await loadHouseholdAndData(session.user!.id);
+      await loadHouseholdAndData(session!.user.id);
       setStatusMsg(`Sketch cached for "${recipe.title}".`);
     } catch (e: any) {
       setStatusMsg(e?.message || 'Sketch failed');
@@ -363,15 +459,18 @@ export function App() {
     }
   }
 
-  async function addToPlan(recipe: Recipe, streamId: PlanStream) {
+  async function addToPlan(recipe: Recipe, streamId: PlanStream, targetDate?: string, customPortions?: number) {
     if (!household) return;
-    const targetDate = upcomingDates.includes(todayISO) ? todayISO : upcomingDates[0];
+    const planDate = targetDate || (upcomingDates.includes(todayISO) ? todayISO : upcomingDates[0]);
+    const portions = customPortions || (streamId === 'kids' ? 3 : recipe.base_portions || 2);
+    const scaleFactor = portions / (recipe.base_portions || 2);
+
     await supabase.from('meal_plan_entries').insert({
       household_id: household.id,
-      plan_date: targetDate,
+      plan_date: planDate,
       stream_id: streamId,
       recipe_id: recipe.id,
-      portions: streamId === 'kids' ? 3 : 2,
+      portions,
       serve_time: '19:30',
     });
 
@@ -379,7 +478,7 @@ export function App() {
       household_id: household.id,
       week_start: weekStartISO,
       name: ing.name,
-      qty: ing.qty,
+      qty: ing.qty ? Math.round(ing.qty * scaleFactor * 10) / 10 : null,
       unit: ing.unit,
       aisle: ing.aisle || 'Other',
       is_pantry: Boolean(ing.is_pantry),
@@ -388,8 +487,8 @@ export function App() {
     }));
     if (rows.length) await supabase.from('docket_items').insert(rows);
 
-    await loadHouseholdAndData(session.user!.id);
-    setStatusMsg(`Added "${recipe.title}" (${streamId.toUpperCase()}) to ${formatDayLabel(targetDate)} & docket.`);
+    await loadHouseholdAndData(session!.user.id);
+    setStatusMsg(`Added "${recipe.title}" (${portions}p · ${streamId.toUpperCase()}) to ${formatDayLabel(planDate)} & Docket.`);
   }
 
   async function addOffMenuEntry(isoDate: string) {
@@ -414,7 +513,7 @@ export function App() {
       return;
     }
     setOffMenuInputs((prev) => ({ ...prev, [isoDate]: '' }));
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
     setStatusMsg(`Added "${title}" to ${formatDayLabel(isoDate)}.`);
   }
 
@@ -444,7 +543,7 @@ export function App() {
       if (entries.length) {
         await supabase.from('meal_plan_entries').insert(entries);
       }
-      await loadHouseholdAndData(session.user!.id);
+      await loadHouseholdAndData(session!.user.id);
       setStatusMsg(data?.rationale || `Drafted W${weekInfo.week} (${weekInfo.year}).`);
       setTab('plan');
     } catch (e: any) {
@@ -475,14 +574,14 @@ export function App() {
     }
     setNewZoneName('');
     if (data) setInvZoneId(data.id);
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
   }
 
   async function renameZone(zone: StorageZone, name: string) {
     const trimmed = name.trim();
     if (!trimmed || trimmed === zone.name) return;
     await supabase.from('storage_zones').update({ name: trimmed }).eq('id', zone.id);
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
   }
 
   async function shiftZoneOrder(zone: StorageZone, delta: -1 | 1) {
@@ -494,12 +593,12 @@ export function App() {
       supabase.from('storage_zones').update({ sort_order: swap.sort_order }).eq('id', zone.id),
       supabase.from('storage_zones').update({ sort_order: zone.sort_order }).eq('id', swap.id),
     ]);
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
   }
 
   async function toggleArchiveZone(zone: StorageZone) {
     await supabase.from('storage_zones').update({ archived: !zone.archived }).eq('id', zone.id);
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
   }
 
   async function addInventoryItem(e: React.FormEvent) {
@@ -519,7 +618,7 @@ export function App() {
       unit: chosen?.kind === 'freezer' ? 'portions' : 'item',
     });
     setInvName('');
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
   }
 
   async function updateInventoryQty(item: InventoryItem, delta: number) {
@@ -581,12 +680,24 @@ export function App() {
       source: 'manual',
     });
     setDocketName('');
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
   }
 
   async function toggleDocket(item: DocketItem) {
     await supabase.from('docket_items').update({ checked: !item.checked }).eq('id', item.id);
-    await loadHouseholdAndData(session.user!.id);
+    await loadHouseholdAndData(session!.user.id);
+  }
+
+  async function deleteDocketItem(id: string) {
+    await supabase.from('docket_items').delete().eq('id', id);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+  }
+
+  async function clearCheckedDocket() {
+    if (!household) return;
+    await supabase.from('docket_items').delete().eq('household_id', household.id).eq('checked', true);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+    setStatusMsg('Cleared ticked items.');
   }
 
   async function logCookSession(e: React.FormEvent) {
@@ -602,14 +713,31 @@ export function App() {
       rating: 5,
     });
     setCookNote('');
+    await loadHouseholdAndData(session!.user.id);
     setStatusMsg(`Logged cook session for "${rec?.title}".`);
   }
 
   const activeZones = useMemo(() => zones.filter((z) => !z.archived), [zones]);
 
+  const filteredRecipes = useMemo(() => {
+    const q = archiveSearch.trim().toLowerCase();
+    if (!q) return recipes;
+    return recipes.filter(
+      (r) =>
+        r.title.toLowerCase().includes(q) ||
+        (r.description || '').toLowerCase().includes(q) ||
+        (r.ingredients || []).some((i) => i.name.toLowerCase().includes(q))
+    );
+  }, [recipes, archiveSearch]);
+
   const activeRecipe = useMemo(
     () => recipes.find((r) => r.id === selectedRecipeId) || recipes[0] || null,
     [recipes, selectedRecipeId]
+  );
+
+  const activeRecipeLogs = useMemo(
+    () => (activeRecipe ? cookLogs.filter((l) => l.recipe_id === activeRecipe.id) : []),
+    [cookLogs, activeRecipe]
   );
 
   const timedSteps = useMemo(() => {
@@ -617,18 +745,32 @@ export function App() {
     return buildServeTimeSchedule(activeRecipe.steps, serveTime);
   }, [activeRecipe, serveTime]);
 
-  if (!authReady) return <div style={{ padding: 24 }}>Loading...</div>;
+  const visibleDocket = useMemo(
+    () => docket.filter((d) => (hidePantry ? !d.is_pantry : true)),
+    [docket, hidePantry]
+  );
+
+  const docketByAisle = useMemo(() => {
+    const groups: Record<string, DocketItem[]> = {};
+    for (const item of visibleDocket) {
+      const key = item.aisle || 'Other';
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(item);
+    }
+    return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
+  }, [visibleDocket]);
+
+  if (!authReady) return <div className="mono" style={{ padding: 24 }}>LOADING...</div>;
   if (!session) return <AuthGate />;
 
   if (!household) {
     return (
       <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', padding: 16 }}>
-        <div className="nb-card" style={{ width: '100%', maxWidth: 460, padding: 24 }}>
+        <div className="nb-card" style={{ width: '100%', maxWidth: 440, padding: 24 }}>
           <div className="tape-tag" style={{ marginBottom: 10 }}>STEP 1 // HOUSEHOLD</div>
           <h2 style={{ margin: '0 0 8px' }}>Create Your Kitchen</h2>
-          <p style={{ fontSize: 12, color: 'var(--muted)' }}>
-            Logged in as <strong>{session.user.email}</strong>. Your User ID is:{' '}
-            <code style={{ userSelect: 'all' }}>{session.user.id}</code>
+          <p style={{ fontSize: 13, color: 'var(--muted)' }}>
+            Signed in as <strong>{session.user.email}</strong>
           </p>
           <form onSubmit={createHousehold} style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <input
@@ -641,30 +783,28 @@ export function App() {
               Create
             </button>
           </form>
-          <p style={{ fontSize: 11, color: 'var(--muted)', marginTop: 14 }}>
-            To link Lauren: have her sign up, then in Supabase Table Editor → <code>household_members</code> add her UID with your Household ID.
-          </p>
         </div>
       </div>
     );
   }
 
-  const visibleDocket = docket.filter((d) => (hidePantry ? !d.is_pantry : true));
   const currentWeekMonday = getMondayOfWeek(todayISO);
+  const uncheckedCount = visibleDocket.filter((i) => !i.checked).length;
+  const tilts = ['-0.6deg', '0.5deg', '-0.3deg', '0.7deg'];
 
   return (
-    <div style={{ maxWidth: 980, margin: '0 auto', padding: 16 }}>
-      <header className="nb-card" style={{ padding: 16, marginBottom: 14, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12, alignItems: 'center' }}>
+    <div className="app-shell">
+      <header className="nb-card" style={{ padding: '12px 14px', marginBottom: 14, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 10, alignItems: 'center' }}>
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <h1 style={{ margin: 0, fontSize: 26 }}>THE PASS</h1>
+            <h1 style={{ margin: 0, fontSize: 22, letterSpacing: '-0.02em' }}>THE PASS</h1>
             <span className="tape-tag">{household.name}</span>
           </div>
-          <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
-            ID: <span style={{ userSelect: 'all' }}>{household.id}</span>
+          <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>
+            W{weekInfo.week} · {weekInfo.year} · ID: <span style={{ userSelect: 'all' }}>{household.id.slice(0, 8)}</span>
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <button className="nb-btn tape" onClick={runDraftMyWeek} disabled={Boolean(busy)}>
             ★ Draft W{weekInfo.week}
           </button>
@@ -675,154 +815,173 @@ export function App() {
       </header>
 
       {busy && (
-        <div className="nb-card" style={{ padding: 10, marginBottom: 12, background: '#DCE8DE', fontSize: 12 }}>
+        <div className="nb-card mono" style={{ padding: '8px 12px', marginBottom: 12, background: 'var(--tape-bg)', color: 'var(--tape)', fontSize: 11, fontWeight: 700 }}>
           {busy}
         </div>
       )}
       {statusMsg && (
-        <div className="nb-card" style={{ padding: 10, marginBottom: 12, fontSize: 12, display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+        <div className="nb-card" style={{ padding: '8px 12px', marginBottom: 12, fontSize: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
           <span>{statusMsg}</span>
-          <button className="nb-btn" style={{ padding: '2px 8px' }} onClick={() => setStatusMsg(null)}>✕</button>
+          <button className="nb-btn" style={{ padding: '2px 7px' }} onClick={() => setStatusMsg(null)}>✕</button>
         </div>
       )}
 
-      <nav style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
+      {/* Desktop Top Nav */}
+      <nav className="desktop-nav">
         {(['archive', 'plan', 'docket', 'inventory', 'service'] as Tab[]).map((t) => (
-          <button
-            key={t}
-            className={`nb-btn ${tab === t ? 'primary' : ''}`}
-            onClick={() => setTab(t)}
-          >
+          <button key={t} className={`nb-btn ${tab === t ? 'primary' : ''}`} onClick={() => setTab(t)}>
             {t === 'archive' && `Archive (${recipes.length})`}
             {t === 'plan' && `Plan (${plan.length})`}
-            {t === 'docket' && `Docket (${visibleDocket.filter((i) => !i.checked).length})`}
+            {t === 'docket' && `Docket (${uncheckedCount})`}
             {t === 'inventory' && `Zones (${inventory.length})`}
             {t === 'service' && 'Service Mode'}
           </button>
         ))}
       </nav>
 
+      {/* ARCHIVE */}
       {tab === 'archive' && (
         <section style={{ display: 'grid', gap: 14 }}>
-          <form className="nb-card" style={{ padding: 14, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleCaptureRecipe}>
+          <form className="nb-card" style={{ padding: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleCaptureRecipe}>
             <input
               className="nb-input"
-              style={{ flex: 1, minWidth: 240 }}
+              style={{ flex: 1, minWidth: 200 }}
               value={captureInput}
               onChange={(e) => setCaptureInput(e.target.value)}
-              placeholder="Paste a recipe URL or type/dictate ingredients & method..."
+              placeholder="Paste URL or type/dictate recipe text..."
             />
             <button className="nb-btn primary" type="submit" disabled={Boolean(busy)}>
-              + Capture Spec
+              + Capture
             </button>
+            <label
+              className="nb-btn tape"
+              style={{ cursor: busy ? 'not-allowed' : 'pointer', opacity: busy ? 0.6 : 1 }}
+            >
+              📷 Photo
+              <input
+                type="file"
+                accept="image/*"
+                capture="environment"
+                style={{ display: 'none' }}
+                disabled={Boolean(busy)}
+                onChange={handleCapturePhoto}
+              />
+            </label>
           </form>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 14 }}>
-            {recipes.map((r) => (
-              <article key={r.id} className="nb-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {r.sketch_url ? (
-                  <img
-                    src={r.sketch_url}
-                    alt={r.title}
-                    style={{ width: '100%', height: 180, objectFit: 'cover', border: '1.5px solid #181816' }}
-                  />
-                ) : (
-                  <div style={{ height: 120, border: '1.5px dashed #181816', display: 'grid', placeItems: 'center', fontSize: 11, color: 'var(--muted)' }}>
-                    NO SKETCH CACHED
-                  </div>
-                )}
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
-                  <h3 style={{ margin: 0, fontSize: 17 }}>{r.title}</h3>
-                  <span className="tape-tag">{r.version}</span>
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                  ACTIVE {r.active_mins}m · TOTAL {r.total_mins}m · {r.base_portions}p
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 'auto' }}>
-                  <button className="nb-btn" onClick={() => generateSketch(r)} disabled={Boolean(busy)}>
-                    {r.sketch_url ? '↻ Re-Sketch' : '✎ Sketch'}
-                  </button>
-                  <button className="nb-btn" onClick={() => addToPlan(r, 'shared')}>+ Shared</button>
-                  <button className="nb-btn" onClick={() => addToPlan(r, 'kids')}>+ Kids</button>
-                  <button
-                    className="nb-btn primary"
-                    onClick={() => {
-                      setSelectedRecipeId(r.id);
-                      setTab('service');
-                    }}
+          {recipes.length > 0 && (
+            <input
+              className="nb-input"
+              value={archiveSearch}
+              onChange={(e) => setArchiveSearch(e.target.value)}
+              placeholder="Search recipes or ingredients..."
+            />
+          )}
+
+          {filteredRecipes.length === 0 ? (
+            <div className="nb-card" style={{ padding: 24, textAlign: 'center', fontSize: 13, color: 'var(--muted)' }}>
+              {recipes.length === 0 ? 'No recipes yet. Snap a cookbook page or paste text above.' : 'No matching recipes.'}
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 12 }}>
+              {filteredRecipes.map((r, idx) => (
+                <article key={r.id} className="nb-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, transform: `rotate(${tilts[idx % tilts.length]})` }}>
+                  <div
+                    onClick={() => openRecipe(r)}
+                    style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 8 }}
                   >
-                    Serve
-                  </button>
-                </div>
-              </article>
-            ))}
-          </div>
+                    {r.sketch_url ? (
+                      <img
+                        src={r.sketch_url}
+                        alt={r.title}
+                        style={{ width: '100%', height: 155, objectFit: 'cover', border: '1px solid var(--ink)', borderRadius: 2 }}
+                      />
+                    ) : (
+                      <div className="mono" style={{ height: 92, border: '1px dashed var(--rule)', background: '#F7F4ED', display: 'grid', placeItems: 'center', fontSize: 10, color: 'var(--muted)' }}>
+                        NO SKETCH · TAP TO VIEW
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
+                      <h3 style={{ margin: 0, fontSize: 16, lineHeight: 1.25 }}>{r.title}</h3>
+                      <span className="tape-tag">{r.version}</span>
+                    </div>
+                    <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                      {r.active_mins}m active · {r.total_mins}m total · {r.base_portions}p · {(r.ingredients || []).length} ing
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 'auto', paddingTop: 6, borderTop: '1px solid var(--rule)' }}>
+                    <button className="nb-btn" onClick={() => openRecipe(r)}>View</button>
+                    <button className="nb-btn" onClick={() => generateSketch(r)} disabled={Boolean(busy)}>
+                      {r.sketch_url ? '↻ Sketch' : '✎ Sketch'}
+                    </button>
+                    <button
+                      className="nb-btn primary"
+                      style={{ marginLeft: 'auto' }}
+                      onClick={() => {
+                        setSelectedRecipeId(r.id);
+                        setDoneSteps({});
+                        setTab('service');
+                      }}
+                    >
+                      Serve
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
+      {/* PLAN */}
       {tab === 'plan' && (
-        <section style={{ display: 'grid', gap: 14 }}>
+        <section style={{ display: 'grid', gap: 12 }}>
           <div className="nb-card" style={{ padding: 12, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <strong style={{ fontSize: 15 }}>W{weekInfo.week} · {weekInfo.year}</strong>
+                <strong className="mono" style={{ fontSize: 14 }}>W{weekInfo.week} · {weekInfo.year}</strong>
                 <span className="tape-tag">
                   {formatDayWithYear(upcomingDates[0])} – {formatDayWithYear(upcomingDates[6])}
                 </span>
               </div>
-              <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
-                {plan.filter((p) => upcomingDates.includes(p.plan_date)).length} meal(s) planned this week
+              <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>
+                {plan.filter((p) => upcomingDates.includes(p.plan_date)).length} meal(s) planned
               </div>
             </div>
 
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <button
-                type="button"
-                className="nb-btn"
-                onClick={() => setWeekStartISO(addDaysISO(weekStartISO, -7))}
-              >
-                ← Prev
+              <button type="button" className="nb-btn" onClick={() => setWeekStartISO(addDaysISO(weekStartISO, -7))}>←</button>
+              <button type="button" className={`nb-btn ${weekStartISO === currentWeekMonday ? 'primary' : ''}`} onClick={() => setWeekStartISO(currentWeekMonday)}>
+                Today
               </button>
-              <button
-                type="button"
-                className={`nb-btn ${weekStartISO === currentWeekMonday ? 'primary' : ''}`}
-                onClick={() => setWeekStartISO(currentWeekMonday)}
-              >
-                This Week
-              </button>
-              <button
-                type="button"
-                className="nb-btn"
-                onClick={() => setWeekStartISO(addDaysISO(weekStartISO, 7))}
-              >
-                Next →
-              </button>
+              <button type="button" className="nb-btn" onClick={() => setWeekStartISO(addDaysISO(weekStartISO, 7))}>→</button>
               <input
                 type="date"
                 className="nb-input"
-                style={{ width: 150, padding: '5px 8px', fontSize: 12 }}
+                style={{ width: 140, padding: '5px 8px', fontSize: 12 }}
                 value={weekStartISO}
                 onChange={(e) => {
                   if (e.target.value) setWeekStartISO(getMondayOfWeek(e.target.value));
                 }}
-                title="Jump to any date's week"
               />
             </div>
           </div>
 
           {calEvents.length > 0 && (
-            <div className="nb-card" style={{ padding: 12 }}>
-              <strong style={{ fontSize: 11 }}>GOOGLE CALENDAR EVENTS (DINNER IMPACT)</strong>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+            <div className="nb-card" style={{ padding: 10 }}>
+              <strong className="mono" style={{ fontSize: 10 }}>CALENDAR</strong>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
                 {calEvents.map((ev, i) => (
                   <span
                     key={i}
+                    className="mono"
                     style={{
-                      fontSize: 11,
-                      padding: '3px 8px',
-                      border: '1px solid #181816',
-                      background: ev.impacts_dinner ? '#C83E2B' : '#FAF8F4',
-                      color: ev.impacts_dinner ? '#fff' : '#181816',
+                      fontSize: 10,
+                      padding: '2px 7px',
+                      border: '1px solid var(--ink)',
+                      background: ev.impacts_dinner ? 'var(--danger)' : '#FAF8F4',
+                      color: ev.impacts_dinner ? '#fff' : 'var(--ink)',
                     }}
                   >
                     {ev.date} {ev.start_time} · {ev.summary}
@@ -832,7 +991,7 @@ export function App() {
             </div>
           )}
 
-          <div style={{ display: 'grid', gap: 10 }}>
+          <div style={{ display: 'grid', gap: 8 }}>
             {upcomingDates.map((isoDate) => {
               const dayEntries = plan.filter((p) => p.plan_date === isoDate);
               const dayEvents = calEvents.filter((ev) => ev.date === isoDate);
@@ -840,43 +999,37 @@ export function App() {
 
               return (
                 <div key={isoDate} className="nb-card" style={{ padding: 12, display: 'grid', gap: 8 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <strong style={{ fontSize: 14 }}>{formatDayLabel(isoDate)}</strong>
                       {isoDate === todayISO && <span className="tape-tag">TODAY</span>}
-                      <span style={{ fontSize: 11, color: 'var(--muted)' }}>{isoDate}</span>
                     </div>
                     {dayEvents.some((e) => e.impacts_dinner) && (
-                      <span style={{ fontSize: 11, padding: '2px 7px', background: '#C83E2B', color: '#fff', border: '1px solid #181816' }}>
-                        Dinner impact
+                      <span className="mono" style={{ fontSize: 10, padding: '2px 6px', background: 'var(--danger)', color: '#fff' }}>
+                        DINNER IMPACT
                       </span>
                     )}
                   </div>
 
                   {dayEntries.length === 0 ? (
-                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>Open / Off-menu</div>
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>Open</div>
                   ) : (
                     <div style={{ display: 'grid', gap: 6 }}>
                       {dayEntries.map((p) => {
                         const rec = recipes.find((r) => r.id === p.recipe_id);
                         return (
-                          <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, borderBottom: '1px solid #e2ddd2', paddingBottom: 4, fontSize: 12 }}>
-                            <div>
-                              <span className="tape-tag">{String(p.stream_id).toUpperCase()}</span>{' '}
-                              <strong>{rec?.title || p.off_menu_title || 'Meal'}</strong>{' '}
-                              {p.is_leftover_chain && <span>(LEFTOVER)</span>}
+                          <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, borderBottom: '1px solid var(--rule)', paddingBottom: 5, fontSize: 13 }}>
+                            <div
+                              style={{ cursor: rec ? 'pointer' : 'default' }}
+                              onClick={() => rec && openRecipe(rec)}
+                            >
+                              <span className="tape-tag">{String(p.stream_id)}</span>{' '}
+                              <strong>{rec?.title || p.off_menu_title || 'Meal'}</strong>
+                              {p.is_leftover_chain && <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}> · LEFTOVER</span>}
                             </div>
                             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                              <span>{p.portions}p</span>
-                              <button
-                                type="button"
-                                className="nb-btn"
-                                style={{ padding: '1px 6px', fontSize: 11 }}
-                                onClick={() => removePlanEntry(p.id)}
-                                title="Remove from plan"
-                              >
-                                ✕
-                              </button>
+                              <span className="mono" style={{ fontSize: 11 }}>{p.portions}p</span>
+                              <button type="button" className="nb-btn" style={{ padding: '2px 6px', fontSize: 10 }} onClick={() => removePlanEntry(p.id)}>✕</button>
                             </div>
                           </div>
                         );
@@ -884,17 +1037,17 @@ export function App() {
                     </div>
                   )}
 
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <input
                       className="nb-input"
-                      style={{ flex: 1, minWidth: 160, padding: '5px 8px', fontSize: 12 }}
+                      style={{ flex: 1, minWidth: 150, padding: '5px 8px', fontSize: 12 }}
                       value={offMenuInputs[isoDate] || ''}
                       onChange={(e) => setOffMenuInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
-                      placeholder="Add off-menu meal (e.g. Leftover curry, Pub)"
+                      placeholder="Off-menu (e.g. Pub, Leftovers)"
                     />
                     <select
                       className="nb-input"
-                      style={{ width: 105, padding: '5px 6px', fontSize: 12 }}
+                      style={{ width: 96, padding: '5px 6px', fontSize: 12 }}
                       value={streamChoice}
                       onChange={(e) => setOffMenuStreams((prev) => ({ ...prev, [isoDate]: e.target.value as PlanStream }))}
                     >
@@ -902,12 +1055,7 @@ export function App() {
                       <option value="us">Us</option>
                       <option value="kids">Kids</option>
                     </select>
-                    <button
-                      type="button"
-                      className="nb-btn"
-                      style={{ padding: '5px 10px', fontSize: 12 }}
-                      onClick={() => addOffMenuEntry(isoDate)}
-                    >
+                    <button type="button" className="nb-btn" style={{ padding: '5px 10px' }} onClick={() => addOffMenuEntry(isoDate)}>
                       + Add
                     </button>
                   </div>
@@ -918,53 +1066,83 @@ export function App() {
         </section>
       )}
 
+      {/* DOCKET */}
       {tab === 'docket' && (
-        <section style={{ display: 'grid', gap: 14 }}>
+        <section style={{ display: 'grid', gap: 12 }}>
           <form className="nb-card" style={{ padding: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={addDocketItem}>
-            <input className="nb-input" style={{ flex: 1, minWidth: 180 }} value={docketName} onChange={(e) => setDocketName(e.target.value)} placeholder="Add item to docket..." />
-            <select className="nb-input" style={{ width: 150 }} value={docketAisle} onChange={(e) => setDocketAisle(e.target.value)}>
+            <input className="nb-input" style={{ flex: 1, minWidth: 160 }} value={docketName} onChange={(e) => setDocketName(e.target.value)} placeholder="Add item..." />
+            <select className="nb-input" style={{ width: 135 }} value={docketAisle} onChange={(e) => setDocketAisle(e.target.value)}>
               <option>Produce</option>
               <option>Meat &amp; Fish</option>
               <option>Dairy</option>
               <option>Bakery</option>
               <option>Pantry</option>
+              <option>Spices</option>
+              <option>Frozen</option>
               <option>Household</option>
             </select>
             <button className="nb-btn primary" type="submit">+ Add</button>
+          </form>
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'space-between' }}>
             <button type="button" className="nb-btn" onClick={() => setHidePantry((v) => !v)}>
               {hidePantry ? 'Show Pantry' : 'Hide Pantry'}
             </button>
-          </form>
+            {docket.some((d) => d.checked) && (
+              <button type="button" className="nb-btn danger" onClick={clearCheckedDocket}>
+                Clear Ticked
+              </button>
+            )}
+          </div>
 
           <div className="docket">
-            <div style={{ textAlign: 'center', borderBottom: '1.5px dashed #181816', paddingBottom: 8, marginBottom: 10 }}>
-              <strong className="stamped">KITCHEN DOCKET // LIVE SYNC</strong>
+            <div style={{ textAlign: 'center', borderBottom: '1.5px dashed var(--ink)', paddingBottom: 8, marginBottom: 12 }}>
+              <strong className="stamped" style={{ fontSize: 13 }}>KITCHEN DOCKET // W{weekInfo.week}</strong>
             </div>
-            {visibleDocket.map((item) => (
-              <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: '1px dotted #aaa', fontSize: 13 }}>
-                <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer', flex: 1 }}>
-                  <input type="checkbox" checked={item.checked} onChange={() => toggleDocket(item)} />
-                  <span className={item.checked ? 'checked-strike' : ''}>
-                    {item.qty ? `${item.qty}${item.unit || ''} ` : ''}{item.name}
-                  </span>
-                </label>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span style={{ fontSize: 10, color: 'var(--muted)' }}>{item.aisle}</span>
-                  <a
-                    href={`https://www.tesco.com/groceries/en-GB/search?query=${encodeURIComponent(item.name)}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    style={{ fontSize: 10, color: '#181816' }}
-                  >
-                    TESCO
-                  </a>
-                </div>
+
+            {docketByAisle.length === 0 ? (
+              <div className="mono" style={{ textAlign: 'center', padding: 16, fontSize: 11, color: 'var(--muted)' }}>
+                DOCKET CLEAR
               </div>
-            ))}
+            ) : (
+              <div style={{ display: 'grid', gap: 14 }}>
+                {docketByAisle.map(([aisle, items]) => (
+                  <div key={aisle}>
+                    <div className="stamped" style={{ fontSize: 10, fontWeight: 700, color: 'var(--tape)', borderBottom: '1px solid var(--ink)', paddingBottom: 3, marginBottom: 6 }}>
+                      {aisle} ({items.filter((i) => !i.checked).length})
+                    </div>
+                    {items.map((item) => (
+                      <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '7px 0', borderBottom: '1px dotted #c6c0b3', fontSize: 13, gap: 8 }}>
+                        <label style={{ display: 'flex', gap: 10, alignItems: 'center', cursor: 'pointer', flex: 1 }}>
+                          <input type="checkbox" checked={item.checked} onChange={() => toggleDocket(item)} style={{ width: 17, height: 17 }} />
+                          <span className={item.checked ? 'checked-strike' : ''}>
+                            {item.qty ? <span className="mono" style={{ fontSize: 12 }}>{formatQty(item.qty)}{item.unit || ''} </span> : null}
+                            {item.name}
+                          </span>
+                        </label>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                          <a
+                            className="mono"
+                            href={`https://www.tesco.com/groceries/en-GB/search?query=${encodeURIComponent(item.name)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ fontSize: 10, color: 'var(--ink)' }}
+                          >
+                            TESCO
+                          </a>
+                          <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => deleteDocketItem(item.id)}>✕</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       )}
 
+      {/* ZONES / INVENTORY */}
       {tab === 'inventory' && (() => {
         const query = invSearch.trim().toLowerCase();
         const getZoneIdForItem = (i: InventoryItem) =>
@@ -977,45 +1155,37 @@ export function App() {
         });
 
         const attentionItems = inventory.filter((i) => i.status === 'use_soon' || i.status === 'low');
-        const zonesToShow = selectedZoneFilter === 'all'
-          ? activeZones
-          : activeZones.filter((z) => z.id === selectedZoneFilter);
+        const zonesToShow = selectedZoneFilter === 'all' ? activeZones : activeZones.filter((z) => z.id === selectedZoneFilter);
 
         return (
-          <section style={{ display: 'grid', gap: 14 }}>
+          <section style={{ display: 'grid', gap: 12 }}>
             <form className="nb-card" style={{ padding: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={addInventoryItem}>
-              <input className="nb-input" style={{ flex: 1, minWidth: 180 }} value={invName} onChange={(e) => setInvName(e.target.value)} placeholder="Item (e.g. Miso Ragù, Coriander)" />
-              <select className="nb-input" style={{ width: 170 }} value={invZoneId} onChange={(e) => setInvZoneId(e.target.value)}>
+              <input className="nb-input" style={{ flex: 1, minWidth: 160 }} value={invName} onChange={(e) => setInvName(e.target.value)} placeholder="Item (e.g. Miso Ragù, Coriander)" />
+              <select className="nb-input" style={{ width: 150 }} value={invZoneId} onChange={(e) => setInvZoneId(e.target.value)}>
                 {activeZones.map((z) => (
                   <option key={z.id} value={z.id}>{z.name}</option>
                 ))}
               </select>
-              <select className="nb-input" style={{ width: 130 }} value={invStatus} onChange={(e) => setInvStatus(e.target.value as any)}>
+              <select className="nb-input" style={{ width: 115 }} value={invStatus} onChange={(e) => setInvStatus(e.target.value as any)}>
                 <option value="fresh">fresh</option>
                 <option value="use_soon">use_soon</option>
                 <option value="stocked">stocked</option>
                 <option value="low">low</option>
                 <option value="out">out</option>
               </select>
-              <input className="nb-input" style={{ width: 70 }} value={invQty} onChange={(e) => setInvQty(e.target.value)} />
+              <input className="nb-input mono" style={{ width: 62 }} value={invQty} onChange={(e) => setInvQty(e.target.value)} />
               <button className="nb-btn tape" type="submit">+ Stash</button>
               <button type="button" className="nb-btn" onClick={() => setShowZoneManager((v) => !v)}>
-                {showZoneManager ? 'Done Zones' : 'Manage Zones'}
+                {showZoneManager ? 'Done' : 'Zones'}
               </button>
             </form>
 
             {showZoneManager && (
-              <div className="nb-card" style={{ padding: 14, display: 'grid', gap: 10 }}>
-                <h3 style={{ margin: 0, fontSize: 15 }}>Storage Zones (Fridges, Freezers &amp; Cupboards)</h3>
+              <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
+                <h3 style={{ margin: 0, fontSize: 14 }}>Storage Zones</h3>
                 <form onSubmit={addZone} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <input
-                    className="nb-input"
-                    style={{ flex: 1, minWidth: 180 }}
-                    value={newZoneName}
-                    onChange={(e) => setNewZoneName(e.target.value)}
-                    placeholder="e.g. Garage Freezer, Drinks Fridge, Spice Cupboard"
-                  />
-                  <select className="nb-input" style={{ width: 140 }} value={newZoneKind} onChange={(e) => setNewZoneKind(e.target.value as ZoneKind)}>
+                  <input className="nb-input" style={{ flex: 1, minWidth: 160 }} value={newZoneName} onChange={(e) => setNewZoneName(e.target.value)} placeholder="e.g. Garage Freezer, Spice Cupboard" />
+                  <select className="nb-input" style={{ width: 125 }} value={newZoneKind} onChange={(e) => setNewZoneKind(e.target.value as ZoneKind)}>
                     <option value="fridge">Fridge</option>
                     <option value="freezer">Freezer</option>
                     <option value="cupboard">Cupboard</option>
@@ -1027,13 +1197,8 @@ export function App() {
 
                 <div style={{ display: 'grid', gap: 6 }}>
                   {zones.map((z, idx) => (
-                    <div key={z.id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <input
-                        className="nb-input"
-                        style={{ flex: 1, minWidth: 160 }}
-                        defaultValue={z.name}
-                        onBlur={(e) => renameZone(z, e.target.value)}
-                      />
+                    <div key={z.id} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <input className="nb-input" style={{ flex: 1, minWidth: 140 }} defaultValue={z.name} onBlur={(e) => renameZone(z, e.target.value)} />
                       <span className="tape-tag">{z.kind}</span>
                       <button type="button" className="nb-btn" disabled={idx === 0 || z.archived} onClick={() => shiftZoneOrder(z, -1)}>↑</button>
                       <button type="button" className="nb-btn" disabled={idx === activeZones.length - 1 || z.archived} onClick={() => shiftZoneOrder(z, 1)}>↓</button>
@@ -1047,54 +1212,29 @@ export function App() {
             )}
 
             {attentionItems.length > 0 && (
-              <div className="nb-card" style={{ padding: 10, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', background: '#FDF3E7' }}>
-                <strong style={{ fontSize: 11 }}>USE SOON / LOW:</strong>
+              <div className="nb-card" style={{ padding: 10, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', background: 'var(--amber-bg)' }}>
+                <strong className="mono" style={{ fontSize: 10 }}>USE SOON / LOW:</strong>
                 {attentionItems.map((i) => (
-                  <button
-                    key={i.id}
-                    type="button"
-                    className="nb-btn"
-                    style={{ fontSize: 11, padding: '2px 8px' }}
-                    onClick={() => sendInventoryToDocket(i)}
-                    title="Click to add to Docket"
-                  >
-                    {i.name} ({i.status}) → Docket
+                  <button key={i.id} type="button" className="nb-btn" style={{ fontSize: 10, padding: '2px 7px' }} onClick={() => sendInventoryToDocket(i)}>
+                    {i.name} → Docket
                   </button>
                 ))}
               </div>
             )}
 
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <button
-                type="button"
-                className={`nb-btn ${selectedZoneFilter === 'all' ? 'primary' : ''}`}
-                onClick={() => setSelectedZoneFilter('all')}
-              >
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <button type="button" className={`nb-btn ${selectedZoneFilter === 'all' ? 'primary' : ''}`} onClick={() => setSelectedZoneFilter('all')}>
                 All ({inventory.length})
               </button>
-              {activeZones.map((z) => {
-                const count = inventory.filter((i) => getZoneIdForItem(i) === z.id).length;
-                return (
-                  <button
-                    key={z.id}
-                    type="button"
-                    className={`nb-btn ${selectedZoneFilter === z.id ? 'primary' : ''}`}
-                    onClick={() => setSelectedZoneFilter(z.id)}
-                  >
-                    {z.name} ({count})
-                  </button>
-                );
-              })}
-              <input
-                className="nb-input"
-                style={{ marginLeft: 'auto', minWidth: 180, flex: '1 1 180px', maxWidth: 260 }}
-                value={invSearch}
-                onChange={(e) => setInvSearch(e.target.value)}
-                placeholder="Search items..."
-              />
+              {activeZones.map((z) => (
+                <button key={z.id} type="button" className={`nb-btn ${selectedZoneFilter === z.id ? 'primary' : ''}`} onClick={() => setSelectedZoneFilter(z.id)}>
+                  {z.name} ({inventory.filter((i) => getZoneIdForItem(i) === z.id).length})
+                </button>
+              ))}
+              <input className="nb-input" style={{ marginLeft: 'auto', minWidth: 160, flex: '1 1 160px', maxWidth: 240 }} value={invSearch} onChange={(e) => setInvSearch(e.target.value)} placeholder="Search..." />
             </div>
 
-            <div style={{ display: 'grid', gap: 12 }}>
+            <div style={{ display: 'grid', gap: 10 }}>
               {zonesToShow.map((zone) => {
                 const items = filteredInventory.filter((i) => getZoneIdForItem(i) === zone.id);
                 return (
@@ -1105,61 +1245,30 @@ export function App() {
                     </div>
 
                     {items.length === 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--muted)', padding: '6px 0' }}>
-                        {query ? 'No matching items in this zone.' : 'Nothing stashed here yet.'}
-                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--muted)' }}>Empty</div>
                     ) : (
                       <div style={{ display: 'grid', gap: 6 }}>
                         {items.map((item) => (
-                          <div
-                            key={item.id}
-                            style={{
-                              display: 'flex',
-                              flexWrap: 'wrap',
-                              gap: 8,
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              padding: '6px 0',
-                              borderBottom: '1px solid #e2ddd2',
-                              fontSize: 12,
-                            }}
-                          >
-                            <strong style={{ minWidth: 140, flex: 1 }}>{item.name}</strong>
+                          <div key={item.id} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--rule)', fontSize: 13 }}>
+                            <strong style={{ minWidth: 130, flex: 1 }}>{item.name}</strong>
                             <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
                               <button type="button" className="nb-btn" style={{ padding: '2px 7px' }} onClick={() => updateInventoryQty(item, -1)}>−</button>
-                              <span style={{ minWidth: 22, textAlign: 'center' }}>{item.quantity ?? 1}</span>
+                              <span className="mono" style={{ minWidth: 22, textAlign: 'center', fontSize: 12 }}>{item.quantity ?? 1}</span>
                               <button type="button" className="nb-btn" style={{ padding: '2px 7px' }} onClick={() => updateInventoryQty(item, 1)}>+</button>
-
-                              <select
-                                className="nb-input"
-                                style={{ width: 105, padding: '2px 4px', fontSize: 11 }}
-                                value={item.status}
-                                onChange={(e) => updateInventoryStatus(item, e.target.value as InventoryItem['status'])}
-                              >
+                              <select className="nb-input" style={{ width: 96, padding: '2px 4px', fontSize: 11 }} value={item.status} onChange={(e) => updateInventoryStatus(item, e.target.value as InventoryItem['status'])}>
                                 <option value="fresh">fresh</option>
                                 <option value="use_soon">use_soon</option>
                                 <option value="stocked">stocked</option>
                                 <option value="low">low</option>
                                 <option value="out">out</option>
                               </select>
-
-                              <select
-                                className="nb-input"
-                                style={{ width: 125, padding: '2px 4px', fontSize: 11 }}
-                                value={getZoneIdForItem(item)}
-                                onChange={(e) => moveInventoryItem(item, e.target.value)}
-                              >
+                              <select className="nb-input" style={{ width: 115, padding: '2px 4px', fontSize: 11 }} value={getZoneIdForItem(item)} onChange={(e) => moveInventoryItem(item, e.target.value)}>
                                 {activeZones.map((z) => (
                                   <option key={z.id} value={z.id}>→ {z.name}</option>
                                 ))}
                               </select>
-
-                              <button type="button" className="nb-btn" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => sendInventoryToDocket(item)} title="Add to Docket">
-                                Docket
-                              </button>
-                              <button type="button" className="nb-btn" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => deleteInventoryItem(item)} title="Remove">
-                                ✕
-                              </button>
+                              <button type="button" className="nb-btn" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => sendInventoryToDocket(item)}>Docket</button>
+                              <button type="button" className="nb-btn danger" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => deleteInventoryItem(item)}>✕</button>
                             </div>
                           </div>
                         ))}
@@ -1173,42 +1282,238 @@ export function App() {
         );
       })()}
 
+      {/* SERVICE MODE */}
       {tab === 'service' && (
-        <section className="nb-card dot-grid" style={{ padding: 16, display: 'grid', gap: 14 }}>
+        <section className="nb-card dot-grid" style={{ padding: 14, display: 'grid', gap: 14 }}>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'end' }}>
-            <label style={{ fontSize: 11, fontWeight: 700, flex: 1, minWidth: 200 }}>
+            <label className="mono" style={{ fontSize: 10, fontWeight: 700, flex: 1, minWidth: 190, display: 'grid', gap: 4 }}>
               RECIPE
-              <select className="nb-input" value={selectedRecipeId} onChange={(e) => setSelectedRecipeId(e.target.value)}>
+              <select
+                className="nb-input"
+                value={selectedRecipeId}
+                onChange={(e) => {
+                  setSelectedRecipeId(e.target.value);
+                  setDoneSteps({});
+                }}
+              >
                 {recipes.map((r) => (
                   <option key={r.id} value={r.id}>{r.title} ({r.version})</option>
                 ))}
               </select>
             </label>
-            <label style={{ fontSize: 11, fontWeight: 700 }}>
+            <label className="mono" style={{ fontSize: 10, fontWeight: 700, display: 'grid', gap: 4 }}>
               SERVE TIME
-              <input className="nb-input" type="time" value={serveTime} onChange={(e) => setServeTime(e.target.value)} />
+              <input className="nb-input mono" type="time" value={serveTime} onChange={(e) => setServeTime(e.target.value)} />
             </label>
           </div>
 
+          {activeRecipe && (activeRecipe.ingredients || []).length > 0 && (
+            <div className="nb-card" style={{ padding: 12 }}>
+              <strong className="stamped" style={{ fontSize: 10, color: 'var(--tape)' }}>MISE EN PLACE</strong>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 4, marginTop: 8, fontSize: 12 }}>
+                {activeRecipe.ingredients.map((ing, i) => (
+                  <div key={i}>
+                    <span className="mono" style={{ fontWeight: 700 }}>{formatQty(ing.qty)} {ing.unit}</span> {ing.name}
+                    {ing.prep ? <span style={{ color: 'var(--muted)' }}> ({ing.prep})</span> : ''}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {timedSteps.length > 0 ? (
             <div style={{ display: 'grid', gap: 8 }}>
-              {timedSteps.map((s) => (
-                <div key={s.step_num} className="nb-card" style={{ padding: 10, display: 'flex', gap: 12, alignItems: 'center' }}>
-                  <strong style={{ fontSize: 13, minWidth: 105 }}>{s.clock_start}–{s.clock_end}</strong>
-                  <span style={{ fontSize: 13 }}>{s.text}</span>
-                </div>
-              ))}
+              {timedSteps.map((s) => {
+                const isDone = Boolean(doneSteps[s.step_num]);
+                return (
+                  <label
+                    key={s.step_num}
+                    className="nb-card"
+                    style={{
+                      padding: 12,
+                      display: 'flex',
+                      gap: 10,
+                      alignItems: 'flex-start',
+                      cursor: 'pointer',
+                      opacity: isDone ? 0.55 : 1,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isDone}
+                      onChange={() => setDoneSteps((prev) => ({ ...prev, [s.step_num]: !isDone }))}
+                      style={{ marginTop: 3, width: 17, height: 17 }}
+                    />
+                    <div style={{ display: 'grid', gap: 2 }}>
+                      <strong className="mono" style={{ fontSize: 11, color: 'var(--tape)' }}>
+                        {s.clock_start}–{s.clock_end} ({s.duration_mins}m)
+                      </strong>
+                      <span className={isDone ? 'checked-strike' : ''} style={{ fontSize: 13 }}>{s.text}</span>
+                    </div>
+                  </label>
+                );
+              })}
             </div>
           ) : (
-            <p style={{ fontSize: 12, color: 'var(--muted)' }}>No timed steps on this recipe yet.</p>
+            <p style={{ fontSize: 12, color: 'var(--muted)', margin: 0 }}>No timed steps on this recipe yet.</p>
           )}
 
           <form onSubmit={logCookSession} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <input className="nb-input" style={{ flex: 1 }} value={cookNote} onChange={(e) => setCookNote(e.target.value)} placeholder="Cook's Log note (e.g. cut salt 20%, 2 mins less)..." />
+            <input className="nb-input" style={{ flex: 1, minWidth: 200 }} value={cookNote} onChange={(e) => setCookNote(e.target.value)} placeholder="Cook's Log note (e.g. cut salt 20%, 2 mins less)..." />
             <button className="nb-btn primary" type="submit">Log Cook</button>
           </form>
+
+          {activeRecipeLogs.length > 0 && (
+            <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 6 }}>
+              <strong className="stamped" style={{ fontSize: 10, color: 'var(--muted)' }}>PREVIOUS COOK NOTES</strong>
+              {activeRecipeLogs.map((l) => (
+                <div key={l.id} style={{ fontSize: 12, borderBottom: '1px solid var(--rule)', paddingBottom: 4 }}>
+                  <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                    {new Date(l.created_at).toLocaleDateString('en-GB')} · {l.recipe_version || 'v1.0'}
+                  </span>
+                  <div>{l.notes}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
+
+      {/* RECIPE VIEWER MODAL */}
+      {viewingRecipe && (() => {
+        const scale = viewPortions / (viewingRecipe.base_portions || 2);
+        return (
+          <div
+            onClick={() => setViewingRecipe(null)}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(26, 26, 24, 0.65)',
+              display: 'grid',
+              placeItems: 'center',
+              padding: 14,
+              zIndex: 100,
+            }}
+          >
+            <div
+              className="nb-card"
+              onClick={(e) => e.stopPropagation()}
+              style={{ width: '100%', maxWidth: 620, maxHeight: '90vh', overflowY: 'auto', padding: 16, display: 'grid', gap: 14 }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 20, lineHeight: 1.2 }}>{viewingRecipe.title}</h2>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--muted)', marginTop: 4 }}>
+                    {viewingRecipe.active_mins}m active · {viewingRecipe.total_mins}m total · {viewingRecipe.version}
+                  </div>
+                </div>
+                <button className="nb-btn" onClick={() => setViewingRecipe(null)}>✕</button>
+              </div>
+
+              {viewingRecipe.sketch_url && (
+                <img
+                  src={viewingRecipe.sketch_url}
+                  alt={viewingRecipe.title}
+                  style={{ width: '100%', maxHeight: 220, objectFit: 'cover', border: '1px solid var(--ink)' }}
+                />
+              )}
+
+              {viewingRecipe.description && (
+                <p style={{ margin: 0, fontSize: 13 }}>{viewingRecipe.description}</p>
+              )}
+
+              {/* Portion Scaler */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', background: '#F7F4ED', border: '1px solid var(--rule)' }}>
+                <span className="mono" style={{ fontSize: 11, fontWeight: 700 }}>PORTIONS:</span>
+                <button className="nb-btn" style={{ padding: '2px 8px' }} onClick={() => setViewPortions((p) => Math.max(1, p - 1))}>−</button>
+                <strong className="mono" style={{ minWidth: 24, textAlign: 'center' }}>{viewPortions}</strong>
+                <button className="nb-btn" style={{ padding: '2px 8px' }} onClick={() => setViewPortions((p) => p + 1)}>+</button>
+                <span className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginLeft: 'auto' }}>
+                  BASE {viewingRecipe.base_portions}p
+                </span>
+              </div>
+
+              <div>
+                <strong className="stamped" style={{ fontSize: 11, color: 'var(--tape)' }}>INGREDIENTS</strong>
+                <ul style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 13, display: 'grid', gap: 4 }}>
+                  {(viewingRecipe.ingredients || []).map((ing, i) => (
+                    <li key={i}>
+                      <span className="mono" style={{ fontWeight: 700 }}>{formatQty(ing.qty * scale)} {ing.unit}</span> {ing.name}
+                      {ing.prep ? <span style={{ color: 'var(--muted)' }}> ({ing.prep})</span> : ''}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div>
+                <strong className="stamped" style={{ fontSize: 11, color: 'var(--tape)' }}>METHOD</strong>
+                <ol style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 13, display: 'grid', gap: 6 }}>
+                  {(viewingRecipe.steps || []).map((s) => (
+                    <li key={s.step_num}>
+                      {s.text} <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>({s.duration_mins}m)</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+
+              {/* Add to Plan with Day Picker */}
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 10, borderTop: '1px solid var(--rule)', alignItems: 'center' }}>
+                <input
+                  type="date"
+                  className="nb-input"
+                  style={{ width: 145, padding: '6px 8px', fontSize: 12 }}
+                  value={viewPlanDate}
+                  onChange={(e) => setViewPlanDate(e.target.value)}
+                />
+                <button className="nb-btn" onClick={() => addToPlan(viewingRecipe, 'shared', viewPlanDate, viewPortions)}>+ Shared</button>
+                <button className="nb-btn" onClick={() => addToPlan(viewingRecipe, 'kids', viewPlanDate, viewPortions)}>+ Kids</button>
+                <button
+                  className="nb-btn primary"
+                  onClick={() => {
+                    setSelectedRecipeId(viewingRecipe.id);
+                    setDoneSteps({});
+                    setViewingRecipe(null);
+                    setTab('service');
+                  }}
+                >
+                  Serve
+                </button>
+                <button
+                  className="nb-btn danger"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={() => deleteRecipe(viewingRecipe.id)}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Mobile Sticky Bottom Nav */}
+      <nav className="bottom-nav">
+        <button className={tab === 'archive' ? 'active' : ''} onClick={() => setTab('archive')}>
+          <span>Archive</span>
+          <span>{recipes.length}</span>
+        </button>
+        <button className={tab === 'plan' ? 'active' : ''} onClick={() => setTab('plan')}>
+          <span>Plan</span>
+          <span>{plan.length}</span>
+        </button>
+        <button className={tab === 'docket' ? 'active' : ''} onClick={() => setTab('docket')}>
+          <span>Docket</span>
+          <span>{uncheckedCount}</span>
+        </button>
+        <button className={tab === 'inventory' ? 'active' : ''} onClick={() => setTab('inventory')}>
+          <span>Zones</span>
+          <span>{inventory.length}</span>
+        </button>
+        <button className={tab === 'service' ? 'active' : ''} onClick={() => setTab('service')}>
+          <span>Serve</span>
+          <span>⏱</span>
+        </button>
+      </nav>
     </div>
   );
 }

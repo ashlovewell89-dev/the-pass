@@ -3,8 +3,7 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 
-const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY")!;
-const MODEL = "gemini-2.5-flash-lite";
+const MODEL = "gemini-3.5-flash-lite";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -59,19 +58,32 @@ serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
   try {
+    const apiKey = Deno.env.get("GEMINI_API_KEY");
+    if (!apiKey) {
+      throw new Error("GEMINI_API_KEY secret is not configured");
+    }
+
     const { rawText, sourceUrl, imageBase64, mimeType } = await req.json();
 
     let textPayload = rawText || "";
     if (sourceUrl && !textPayload) {
-      const pageRes = await fetch(sourceUrl);
+      const pageRes = await fetch(sourceUrl, {
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; ThePassBot/1.0)" },
+      });
+      if (!pageRes.ok) {
+        throw new Error(`Failed to fetch source URL (${pageRes.status})`);
+      }
       const html = await pageRes.text();
-      // Strip scripts/styles to keep token count tiny
       textPayload = html
         .replace(/<script[\s\S]*?<\/script>/gi, "")
         .replace(/<style[\s\S]*?<\/style>/gi, "")
         .replace(/<[^>]+>/g, " ")
         .replace(/\s+/g, " ")
         .slice(0, 18000);
+
+      if (/instagram\.com/i.test(sourceUrl) && textPayload.length < 400) {
+        throw new Error("Instagram blocked the recipe text. Paste the caption text or upload a photo instead.");
+      }
     }
 
     const parts: any[] = [
@@ -82,6 +94,7 @@ Rules:
 - Convert US cups/oz/F to UK metric (g, ml, C) where sensible.
 - Split every ingredient into qty, unit, name, prep (e.g., "finely diced"), UK supermarket aisle (Produce, Meat & Fish, Dairy, Bakery, Pantry, Spices, Frozen), and is_pantry (true for salt, pepper, olive oil, common spices, flour).
 - Break method steps into timed actions with duration_mins, active (true if hands-on), and parallel (true if it can run while another passive step cooks).
+- If the input does not contain an actual recipe (for example, a login wall), set title to "NO_RECIPE_FOUND" and leave ingredients and steps empty.
 Input:
 ${textPayload}`,
       },
@@ -97,7 +110,7 @@ ${textPayload}`,
     }
 
     const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${GEMINI_API_KEY}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -112,8 +125,17 @@ ${textPayload}`,
     );
 
     const data = await geminiRes.json();
+    if (!geminiRes.ok) {
+      throw new Error(data?.error?.message || `Gemini API error (${geminiRes.status})`);
+    }
+
     const jsonText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!jsonText) throw new Error(data?.error?.message || "No recipe extracted");
+
+    const parsedCheck = JSON.parse(jsonText);
+    if (parsedCheck?.title === "NO_RECIPE_FOUND" || !parsedCheck?.ingredients?.length) {
+      throw new Error("No recipe found in that link or text. Try pasting the caption or uploading a photo.");
+    }
 
     return new Response(jsonText, {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
