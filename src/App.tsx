@@ -2249,11 +2249,7 @@ export function App() {
                   rows={4}
                   value={bulkText}
                   onChange={(e) => setBulkText(e.target.value)}
-                  placeholder={"Chopped tomatoes x4
-500g Basmati rice
-2 jars Pesto
-Chickpeas x3
-Soy sauce"}
+                  placeholder={"Chopped tomatoes x4\n500g Basmati rice\n2 jars Pesto\nChickpeas x3\nSoy sauce"}
                 />
                 <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                   <button type="button" className="nb-btn" onClick={() => setShowBulkCatalog(false)}>Cancel</button>
