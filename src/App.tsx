@@ -176,6 +176,31 @@ interface KitchenIdea {
   matched_recipe_title?: string | null;
 }
 
+interface DocketStockStatus {
+  status: 'covered' | 'partial' | 'unknown_unit';
+  zoneName: string;
+  badge: string;
+  isUseSoon: boolean;
+  buyQty: number | null;
+  buyUnit: string | null;
+}
+
+interface DocketEstimateItem {
+  docket_id: string;
+  name: string;
+  assumed_pack: string;
+  est_gbp: number;
+}
+
+interface DocketEstimate {
+  total_low_gbp: number;
+  total_high_gbp: number;
+  summary: string;
+  priced_count: number;
+  skipped_covered_count: number;
+  itemsById: Record<string, DocketEstimateItem>;
+}
+
 const IDEA_PRESETS: Array<{ label: string; prompt: string }> = [
   { label: 'Breakfast', prompt: 'Warm, satisfying breakfast using what we have in stock' },
   { label: 'Quick Lunch', prompt: 'Fast 15-20 minute lunch from what is in the fridge and cupboard' },
@@ -260,8 +285,16 @@ function normalizeKey(name: string, unit: string): string {
   return `${cleanName}|${cleanUnit}`;
 }
 
+const INGREDIENT_MODIFIERS = new Set([
+  'large', 'medium', 'small', 'extra', 'xl', 'jumbo', 'baby', 'mini',
+  'free', 'range', 'organic', 'fresh', 'freshly', 'whole', 'raw',
+  'unsalted', 'salted', 'ripe', 'unripe', 'british', 'uk', 'english',
+  'lean', 'fine', 'flaky', 'coarse', 'sea', 'table', 'plain',
+  'good', 'quality', 'best', 'finely', 'roughly', 'thinly', 'thickly',
+]);
+
 function normalizeIngredientForMatch(raw: string): string {
-  return raw
+  const tokens = raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
@@ -270,20 +303,61 @@ function normalizeIngredientForMatch(raw: string): string {
     .split(' ')
     .filter(Boolean)
     .map((word) => {
+      if (word === 'minced') return 'mince';
       if (word.length > 4 && word.endsWith('ies')) return word.slice(0, -3) + 'y';
       if (word.length > 4 && word.endsWith('oes')) return word.slice(0, -2);
       if (word.length > 3 && word.endsWith('s') && !word.endsWith('ss') && !word.endsWith('us') && !word.endsWith('is')) {
         return word.slice(0, -1);
       }
       return word;
-    })
-    .join(' ');
+    });
+
+  const filtered = tokens.filter((w) => !INGREDIENT_MODIFIERS.has(w));
+  const finalTokens = filtered.length > 0 ? filtered : tokens;
+  return finalTokens.sort().join(' ');
 }
 
 function isSameIngredientName(a: string, b: string): boolean {
   const na = normalizeIngredientForMatch(a);
   const nb = normalizeIngredientForMatch(b);
   return na.length >= 2 && na === nb;
+}
+
+function parseUnitGroup(unit: string | null | undefined): { group: string; factor: number; label: string } {
+  const u = (unit || '').trim().toLowerCase().replace(/\.$/, '');
+  if (!u || ['item', 'items', 'whole', 'piece', 'pieces', 'each', 'unit', 'units', 'egg', 'eggs', 'clove', 'cloves', 'slice', 'slices', 'head', 'heads', 'bulb', 'bulbs', 'joint', 'joints'].includes(u)) {
+    return { group: 'count', factor: 1, label: '' };
+  }
+  if (['g', 'gram', 'grams'].includes(u)) return { group: 'mass', factor: 1, label: 'g' };
+  if (['kg', 'kilogram', 'kilograms', 'kilo', 'kilos'].includes(u)) return { group: 'mass', factor: 1000, label: 'kg' };
+  if (['ml', 'millilitre', 'millilitres', 'milliliter', 'milliliters'].includes(u)) return { group: 'volume', factor: 1, label: 'ml' };
+  if (['l', 'litre', 'litres', 'liter', 'liters'].includes(u)) return { group: 'volume', factor: 1000, label: 'L' };
+  const singular = u.endsWith('s') && u.length > 3 ? u.slice(0, -1) : u;
+  return { group: `unit:${singular}`, factor: 1, label: singular };
+}
+
+function formatBaseQty(baseQty: number, group: string, fallbackUnit: string): { qty: number; unit: string; text: string } {
+  if (group === 'mass') {
+    if (baseQty >= 1000) {
+      const kg = Math.round((baseQty / 1000) * 100) / 100;
+      return { qty: kg, unit: 'kg', text: `${formatQty(kg)} kg` };
+    }
+    const g = Math.round(baseQty * 10) / 10;
+    return { qty: g, unit: 'g', text: `${formatQty(g)} g` };
+  }
+  if (group === 'volume') {
+    if (baseQty >= 1000) {
+      const l = Math.round((baseQty / 1000) * 100) / 100;
+      return { qty: l, unit: 'L', text: `${formatQty(l)} L` };
+    }
+    const ml = Math.round(baseQty * 10) / 10;
+    return { qty: ml, unit: 'ml', text: `${formatQty(ml)} ml` };
+  }
+  const rounded = Math.round(baseQty * 10) / 10;
+  if (group === 'count') {
+    return { qty: rounded, unit: 'item', text: formatQty(rounded) };
+  }
+  return { qty: rounded, unit: fallbackUnit, text: fallbackUnit ? `${formatQty(rounded)} ${fallbackUnit}` : formatQty(rounded) };
 }
 
 function daysBetweenISO(fromISO: string, toISO: string): number {
@@ -513,6 +587,8 @@ export function App() {
   const [docketAisle, setDocketAisle] = useState('Produce');
   const [hidePantry, setHidePantry] = useState(true);
   const [showAllDocket, setShowAllDocket] = useState(false);
+  const [docketEstimate, setDocketEstimate] = useState<DocketEstimate | null>(null);
+  const [estimatingDocket, setEstimatingDocket] = useState(false);
 
   // Inventory & zone management (polished for kitchen cataloging)
   const [invName, setInvName] = useState('');
@@ -2296,19 +2372,143 @@ export function App() {
     return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
   }, [visibleDocket]);
 
-  function findInStockZone(itemName: string): string | null {
-    if (itemName.trim().length < 2) return null;
-    const hit = inventory.find(
+  function getDocketStockStatus(item: DocketItem): DocketStockStatus | null {
+    if (item.name.trim().length < 2) return null;
+    const hits = inventory.filter(
       (i) =>
-        (i.status === 'stocked' || i.status === 'fresh') &&
+        (i.status === 'stocked' || i.status === 'fresh' || i.status === 'use_soon') &&
         (i.quantity ?? 1) > 0 &&
-        isSameIngredientName(i.name, itemName)
+        isSameIngredientName(i.name, item.name)
     );
-    if (!hit) return null;
+    if (!hits.length) return null;
+
+    const first = hits[0];
     const z =
-      (hit.zone_id ? activeZones.find((zn) => zn.id === hit.zone_id) : undefined) ||
-      activeZones.find((zn) => zn.kind === hit.zone);
-    return z?.name || hit.zone || 'In stock';
+      (first.zone_id ? activeZones.find((zn) => zn.id === first.zone_id) : undefined) ||
+      activeZones.find((zn) => zn.kind === first.zone);
+    const zoneName = z?.name || first.zone || 'Stock';
+    const isUseSoon = hits.some((h) => h.status === 'use_soon');
+
+    const needUnitInfo = parseUnitGroup(item.unit);
+    const needQty = item.qty && item.qty > 0 ? item.qty : null;
+
+    let comparableHaveBase = 0;
+    let hasComparable = false;
+    for (const h of hits) {
+      const hUnit = parseUnitGroup(h.unit);
+      if (hUnit.group === needUnitInfo.group) {
+        comparableHaveBase += (h.quantity ?? 1) * hUnit.factor;
+        hasComparable = true;
+      }
+    }
+
+    if (needQty !== null && hasComparable) {
+      const needBase = needQty * needUnitInfo.factor;
+      const haveFmt = formatBaseQty(comparableHaveBase, needUnitInfo.group, needUnitInfo.label);
+      if (comparableHaveBase >= needBase - 0.001) {
+        return {
+          status: 'covered',
+          zoneName,
+          badge: `IN ${zoneName} (${haveFmt.text})`,
+          isUseSoon,
+          buyQty: 0,
+          buyUnit: null,
+        };
+      }
+      const shortfallBase = needBase - comparableHaveBase;
+      const buyFmt = formatBaseQty(shortfallBase, needUnitInfo.group, needUnitInfo.label);
+      return {
+        status: 'partial',
+        zoneName,
+        badge: `${haveFmt.text} IN ${zoneName} · BUY ${buyFmt.text}`,
+        isUseSoon,
+        buyQty: buyFmt.qty,
+        buyUnit: buyFmt.unit,
+      };
+    }
+
+    const firstUnit = parseUnitGroup(first.unit);
+    const firstFmt = formatBaseQty((first.quantity ?? 1) * firstUnit.factor, firstUnit.group, firstUnit.label);
+    return {
+      status: 'unknown_unit',
+      zoneName,
+      badge: `IN ${zoneName} (${firstFmt.text})`,
+      isUseSoon,
+      buyQty: item.qty,
+      buyUnit: item.unit,
+    };
+  }
+
+  async function runEstimateDocket() {
+    const unchecked = visibleDocket.filter((d) => !d.checked);
+    if (!unchecked.length) {
+      setStatusMsg('No unchecked items to estimate.');
+      return;
+    }
+
+    let skippedCovered = 0;
+    const toPrice: Array<{ docket_id: string; name: string; qty: number | null; unit: string | null; aisle: string }> = [];
+
+    for (const item of unchecked) {
+      const stock = getDocketStockStatus(item);
+      if (stock?.status === 'covered') {
+        skippedCovered += 1;
+        continue;
+      }
+      toPrice.push({
+        docket_id: item.id,
+        name: item.name,
+        qty: stock?.status === 'partial' ? stock.buyQty : item.qty,
+        unit: stock?.status === 'partial' ? stock.buyUnit : item.unit,
+        aisle: item.aisle || 'Other',
+      });
+    }
+
+    if (!toPrice.length) {
+      setDocketEstimate({
+        total_low_gbp: 0,
+        total_high_gbp: 0,
+        summary: 'Everything on this list is already covered by your stocked Zones.',
+        priced_count: 0,
+        skipped_covered_count: skippedCovered,
+        itemsById: {},
+      });
+      return;
+    }
+
+    setEstimatingDocket(true);
+    setStatusMsg(null);
+    try {
+      const { data, error } = await supabase.functions.invoke('estimate-docket', {
+        body: { items: toPrice },
+      });
+      if (error) throw error;
+
+      const itemsById: Record<string, DocketEstimateItem> = {};
+      for (const row of Array.isArray(data?.items) ? data.items : []) {
+        if (row?.docket_id) {
+          itemsById[String(row.docket_id)] = {
+            docket_id: String(row.docket_id),
+            name: String(row.name || ''),
+            assumed_pack: String(row.assumed_pack || ''),
+            est_gbp: Number(row.est_gbp) || 0,
+          };
+        }
+      }
+
+      setDocketEstimate({
+        total_low_gbp: Number(data?.total_low_gbp) || 0,
+        total_high_gbp: Number(data?.total_high_gbp) || 0,
+        summary: String(data?.summary || 'Estimated at typical UK supermarket pack sizes.'),
+        priced_count: toPrice.length,
+        skipped_covered_count: skippedCovered,
+        itemsById,
+      });
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Estimate failed. Make sure estimate-docket Edge Function is deployed.');
+    } finally {
+      setEstimatingDocket(false);
+    }
   }
 
   if (!authReady) return <div className="mono" style={{ padding: 24 }}>LOADING...</div>;
@@ -3085,12 +3285,39 @@ export function App() {
                 </button>
               </>
             )}
+            {uncheckedCount > 0 && (
+              <button
+                type="button"
+                className="nb-btn tape"
+                disabled={estimatingDocket || Boolean(busy)}
+                onClick={runEstimateDocket}
+              >
+                {estimatingDocket ? 'Estimating...' : '★ Estimate Shop'}
+              </button>
+            )}
             {scopedDocket.length > 0 && (
-              <button type="button" className="nb-btn danger" style={{ marginLeft: 'auto' }} onClick={resetCurrentShopDocket}>
+              <button type="button" className="nb-btn danger" style={{ marginLeft: 'auto' }} onClick={() => { setDocketEstimate(null); resetCurrentShopDocket(); }}>
                 Reset Shop
               </button>
             )}
           </div>
+
+          {docketEstimate && (
+            <div className="nb-card" style={{ padding: 12, background: '#F7F4ED', display: 'grid', gap: 6 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong className="stamped" style={{ fontSize: 12, color: 'var(--tape)' }}>
+                    EST. SHOP: £{docketEstimate.total_low_gbp.toFixed(2)} – £{docketEstimate.total_high_gbp.toFixed(2)}
+                  </strong>
+                  <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                    {docketEstimate.priced_count} priced{docketEstimate.skipped_covered_count > 0 ? ` · ${docketEstimate.skipped_covered_count} covered in Zones` : ''}
+                  </span>
+                </div>
+                <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => setDocketEstimate(null)}>✕</button>
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--muted)' }}>{docketEstimate.summary}</div>
+            </div>
+          )}
 
           <div className="docket">
             <div style={{ textAlign: 'center', borderBottom: '1.5px dashed var(--ink)', paddingBottom: 8, marginBottom: 12 }}>
@@ -3111,7 +3338,8 @@ export function App() {
                       {aisle} ({items.filter((i) => !i.checked).length})
                     </div>
                     {items.map((item) => {
-                      const inStockZone = !item.checked ? findInStockZone(item.name) : null;
+                      const stockStatus = !item.checked ? getDocketStockStatus(item) : null;
+                      const estRow = !item.checked ? docketEstimate?.itemsById?.[item.id] : undefined;
                       return (
                         <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '7px 0', borderBottom: '1px dotted #c6c0b3', fontSize: 13, gap: 8 }}>
                           <label style={{ display: 'flex', gap: 10, alignItems: 'center', cursor: 'pointer', flex: 1 }}>
@@ -3124,8 +3352,22 @@ export function App() {
                               {item.notes && (
                                 <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>({item.notes})</span>
                               )}
-                              {inStockZone && (
-                                <span className="tape-tag amber">IN {inStockZone}</span>
+                              {stockStatus && (
+                                <span
+                                  className={`tape-tag ${stockStatus.status === 'covered' ? '' : 'amber'}`}
+                                  style={
+                                    stockStatus.status === 'partial'
+                                      ? { border: '1px solid var(--amber-ink)', fontWeight: 700 }
+                                      : undefined
+                                  }
+                                >
+                                  {stockStatus.badge}
+                                </span>
+                              )}
+                              {estRow && estRow.est_gbp > 0 && (
+                                <span className="mono" style={{ fontSize: 10, color: 'var(--tape)', fontWeight: 700 }}>
+                                  ~£{estRow.est_gbp.toFixed(2)}{estRow.assumed_pack ? ` · ${estRow.assumed_pack}` : ''}
+                                </span>
                               )}
                             </div>
                           </label>
