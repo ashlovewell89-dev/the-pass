@@ -68,6 +68,21 @@ interface CookLog {
   created_at: string;
 }
 
+interface RecipeVersion {
+  id: string;
+  recipe_id: string;
+  version: string;
+  title: string;
+  description: string | null;
+  active_mins: number;
+  total_mins: number;
+  base_portions: number;
+  ingredients: Recipe['ingredients'];
+  steps: MethodStep[];
+  change_note: string | null;
+  created_at: string;
+}
+
 interface InventoryItem {
   id: string;
   name: string;
@@ -123,6 +138,32 @@ interface PutAwayItem {
   status: InventoryItem['status'];
   reason: string;
   include: boolean;
+}
+
+interface ServiceDish {
+  ticketId: string;
+  recipeId: string;
+  serveTime: string;
+  portions: number;
+  streamLabel?: string;
+}
+
+interface ExpeditedStep {
+  key: string;
+  clock_start: string;
+  clock_end: string;
+  duration_mins: number;
+  dishTitle: string;
+  streamLabel?: string;
+  text: string;
+  equipment?: string;
+  isCompromise?: boolean;
+}
+
+interface ExpeditedPlan {
+  summary: string;
+  compromises: Array<{ title: string; detail: string }>;
+  steps: ExpeditedStep[];
 }
 
 const FALLBACK_STREAMS: PlanStream[] = [
@@ -208,6 +249,19 @@ function daysBetweenISO(fromISO: string, toISO: string): number {
   return Math.round((t2 - t1) / 86400000);
 }
 
+function getCurrentTimeHHMM(): string {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+function addMinutesToHHMM(hhmm: string, minsToAdd: number): string {
+  const [h, m] = (hhmm || '19:00').split(':').map(Number);
+  const total = (((h || 0) * 60 + (m || 0) + Math.round(minsToAdd)) % 1440 + 1440) % 1440;
+  const nh = Math.floor(total / 60);
+  const nm = total % 60;
+  return `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
+}
+
 // Parse quick bulk-catalog lines like "Tinned tomatoes x4", "500g Basmati rice", "2 jars pesto"
 function parseBulkLine(raw: string, defaultUnit: string): { name: string; quantity: number; unit: string } | null {
   const line = raw.trim();
@@ -236,6 +290,81 @@ function parseBulkLine(raw: string, defaultUnit: string): { name: string; quanti
   return { name: line, quantity: 1, unit: defaultUnit };
 }
 
+function bumpVersion(current: string | null | undefined, kind: 'minor' | 'major'): string {
+  const m = String(current || 'v1.0').match(/v?(\d+)\.(\d+)/i);
+  const major = m ? Number(m[1]) : 1;
+  const minor = m ? Number(m[2]) : 0;
+  if (kind === 'major') return `v${major + 1}.0`;
+  return `v${major}.${minor + 1}`;
+}
+
+function parseIngredientsLines(text: string): Recipe['ingredients'] {
+  return text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [mainPart, ...prepParts] = line.split(',');
+      const prep = prepParts.join(',').trim();
+      const m = mainPart
+        .trim()
+        .match(/^(\d+(?:\.\d+)?)\s*(kg|g|ml|l|tbsp|tsp|tins?|jars?|packs?|bags?|bottles?|bunches?|cloves?|slices?|cm)?\s+(.+)$/i);
+      if (m) {
+        return {
+          qty: Number(m[1]) || 1,
+          unit: (m[2] || '').trim(),
+          name: m[3].trim(),
+          prep: prep || undefined,
+          aisle: 'Other',
+          is_pantry: false,
+        };
+      }
+      return {
+        qty: 1,
+        unit: '',
+        name: mainPart.trim(),
+        prep: prep || undefined,
+        aisle: 'Other',
+        is_pantry: false,
+      };
+    });
+}
+
+function parseStepsLines(text: string): MethodStep[] {
+  return text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((line, idx) => {
+      const durMatch = line.match(/\((\d+)\s*m(?:in(?:s)?)?\)/i);
+      const duration_mins = durMatch ? Number(durMatch[1]) : 5;
+      const cleanText = line.replace(/\s*\(\d+\s*m(?:in(?:s)?)?\)/i, '').trim();
+      return {
+        step_num: idx + 1,
+        text: cleanText || line,
+        duration_mins,
+        active: true,
+        parallel: false,
+      };
+    });
+}
+
+function formatIngredientsForEditor(ingredients: Recipe['ingredients']): string {
+  return (ingredients || [])
+    .map((ing) => {
+      const qtyStr = ing.qty ? `${formatQty(ing.qty)}${ing.unit ? ` ${ing.unit}` : ''} ` : '';
+      const prepStr = ing.prep ? `, ${ing.prep}` : '';
+      return `${qtyStr}${ing.name}${prepStr}`.trim();
+    })
+    .join('\n');
+}
+
+function formatStepsForEditor(steps: MethodStep[]): string {
+  return (steps || [])
+    .map((s) => `${s.text}${s.duration_mins ? ` (${s.duration_mins}m)` : ''}`)
+    .join('\n');
+}
+
 export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -258,6 +387,29 @@ export function App() {
 
   // Capture & Archive states
   const [captureInput, setCaptureInput] = useState('');
+  const [showWriteModal, setShowWriteModal] = useState(false);
+  const [writeMode, setWriteMode] = useState<'ai' | 'manual'>('ai');
+  const [longText, setLongText] = useState('');
+  const [manTitle, setManTitle] = useState('');
+  const [manDesc, setManDesc] = useState('');
+  const [manPortions, setManPortions] = useState('2');
+  const [manActiveMins, setManActiveMins] = useState('20');
+  const [manTotalMins, setManTotalMins] = useState('35');
+  const [manIngredientsText, setManIngredientsText] = useState('');
+  const [manStepsText, setManStepsText] = useState('');
+  const [editingRecipe, setEditingRecipe] = useState<Recipe | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editPortions, setEditPortions] = useState('2');
+  const [editActiveMins, setEditActiveMins] = useState('20');
+  const [editTotalMins, setEditTotalMins] = useState('35');
+  const [editIngredientsText, setEditIngredientsText] = useState('');
+  const [editStepsText, setEditStepsText] = useState('');
+  const [editSaveMode, setEditSaveMode] = useState<'fix' | 'minor' | 'major'>('minor');
+  const [editChangeNote, setEditChangeNote] = useState('');
+  const [recipeVersions, setRecipeVersions] = useState<RecipeVersion[]>([]);
+  const [versionsTableMissing, setVersionsTableMissing] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
   const [archiveSearch, setArchiveSearch] = useState('');
   const [viewingRecipe, setViewingRecipe] = useState<Recipe | null>(null);
   const [viewPortions, setViewPortions] = useState<number>(2);
@@ -306,11 +458,21 @@ export function App() {
   const [invStatusFilter, setInvStatusFilter] = useState<InvStatusFilter>('all');
   const [invSearch, setInvSearch] = useState('');
 
-  // Service mode
+  // Service mode (Multi-Dish Expediter)
   const [selectedRecipeId, setSelectedRecipeId] = useState<string>('');
+  const [serviceTimingMode, setServiceTimingMode] = useState<'serve_at' | 'start_now'>('serve_at');
   const [serveTime, setServeTime] = useState('19:30');
+  const [startTime, setStartTime] = useState<string>(() => getCurrentTimeHHMM());
+  const [serviceTicket, setServiceTicket] = useState<ServiceDish[]>([]);
+  const [addDishRecipeId, setAddDishRecipeId] = useState<string>('');
+  const [kitOvens, setKitOvens] = useState<number>(1);
+  const [kitHobs, setKitHobs] = useState<number>(4);
+  const [kitAirFryer, setKitAirFryer] = useState<boolean>(false);
+  const [kitBbq, setKitBbq] = useState<boolean>(false);
+  const [kitSousVide, setKitSousVide] = useState<boolean>(false);
+  const [expeditedPlan, setExpeditedPlan] = useState<ExpeditedPlan | null>(null);
   const [cookNote, setCookNote] = useState('');
-  const [doneSteps, setDoneSteps] = useState<Record<number, boolean>>({});
+  const [doneSteps, setDoneSteps] = useState<Record<string, boolean>>({});
 
   const upcomingDates = useMemo(
     () => Array.from({ length: 7 }, (_, i) => addDaysISO(weekStartISO, i)),
@@ -448,10 +610,157 @@ export function App() {
     }
   }
 
+  async function loadRecipeVersions(recipeId: string) {
+    const { data, error } = await supabase
+      .from('recipe_versions')
+      .select('*')
+      .eq('recipe_id', recipeId)
+      .order('created_at', { ascending: false });
+    if (error) {
+      setVersionsTableMissing(true);
+      setRecipeVersions([]);
+    } else {
+      setVersionsTableMissing(false);
+      setRecipeVersions((data as RecipeVersion[]) || []);
+    }
+  }
+
   function openRecipe(r: Recipe) {
     setViewingRecipe(r);
     setViewPortions(r.base_portions || 2);
     setViewPlanDate(upcomingDates.includes(todayISO) ? todayISO : upcomingDates[0]);
+    setShowHistory(false);
+    setRecipeVersions([]);
+    loadRecipeVersions(r.id);
+  }
+
+  function startEditRecipe(r: Recipe) {
+    setEditingRecipe(r);
+    setEditTitle(r.title);
+    setEditDesc(r.description || '');
+    setEditPortions(String(r.base_portions || 2));
+    setEditActiveMins(String(r.active_mins || 20));
+    setEditTotalMins(String(r.total_mins || 35));
+    setEditIngredientsText(formatIngredientsForEditor(r.ingredients || []));
+    setEditStepsText(formatStepsForEditor(r.steps || []));
+    setEditSaveMode('minor');
+    setEditChangeNote('');
+  }
+
+  async function handleSaveEditedRecipe(e: React.FormEvent) {
+    e.preventDefault();
+    if (!household || !editingRecipe || !editTitle.trim()) return;
+    setBusy('Saving recipe changes...');
+    setStatusMsg(null);
+    try {
+      const nextIngredients = parseIngredientsLines(editIngredientsText);
+      const nextSteps = parseStepsLines(editStepsText);
+      const nextVersion =
+        editSaveMode === 'fix'
+          ? editingRecipe.version || 'v1.0'
+          : bumpVersion(editingRecipe.version, editSaveMode);
+
+      if (editSaveMode !== 'fix') {
+        const { error: snapErr } = await supabase.from('recipe_versions').insert({
+          household_id: household.id,
+          recipe_id: editingRecipe.id,
+          version: editingRecipe.version || 'v1.0',
+          title: editingRecipe.title,
+          description: editingRecipe.description,
+          active_mins: editingRecipe.active_mins,
+          total_mins: editingRecipe.total_mins,
+          base_portions: editingRecipe.base_portions,
+          ingredients: editingRecipe.ingredients || [],
+          steps: editingRecipe.steps || [],
+          change_note: editChangeNote.trim() || `Archived before ${nextVersion}`,
+        });
+        if (snapErr) {
+          setVersionsTableMissing(true);
+        }
+      }
+
+      const { data: updated, error: updErr } = await supabase
+        .from('recipes')
+        .update({
+          title: editTitle.trim(),
+          description: editDesc.trim(),
+          version: nextVersion,
+          active_mins: Math.max(1, Number(editActiveMins) || 20),
+          total_mins: Math.max(1, Number(editTotalMins) || 35),
+          base_portions: Math.max(1, Number(editPortions) || 2),
+          ingredients: nextIngredients,
+          steps: nextSteps,
+        })
+        .eq('id', editingRecipe.id)
+        .select()
+        .single();
+      if (updErr) throw updErr;
+
+      setEditingRecipe(null);
+      await loadHouseholdAndData(session!.user.id);
+      if (updated) {
+        setViewingRecipe(updated as Recipe);
+        loadRecipeVersions(updated.id);
+      }
+      setStatusMsg(
+        editSaveMode === 'fix'
+          ? `Updated "${editTitle.trim()}" (${nextVersion}).`
+          : `Saved "${editTitle.trim()}" as ${nextVersion}.`
+      );
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Could not save recipe edits');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function restoreRecipeVersion(ver: RecipeVersion) {
+    if (!household || !viewingRecipe) return;
+    setBusy(`Restoring ${ver.version}...`);
+    try {
+      const nextVersion = bumpVersion(viewingRecipe.version, 'minor');
+      await supabase.from('recipe_versions').insert({
+        household_id: household.id,
+        recipe_id: viewingRecipe.id,
+        version: viewingRecipe.version || 'v1.0',
+        title: viewingRecipe.title,
+        description: viewingRecipe.description,
+        active_mins: viewingRecipe.active_mins,
+        total_mins: viewingRecipe.total_mins,
+        base_portions: viewingRecipe.base_portions,
+        ingredients: viewingRecipe.ingredients || [],
+        steps: viewingRecipe.steps || [],
+        change_note: `Archived before restoring ${ver.version}`,
+      });
+
+      const { data: updated, error } = await supabase
+        .from('recipes')
+        .update({
+          title: ver.title,
+          description: ver.description,
+          version: nextVersion,
+          active_mins: ver.active_mins,
+          total_mins: ver.total_mins,
+          base_portions: ver.base_portions,
+          ingredients: ver.ingredients || [],
+          steps: ver.steps || [],
+        })
+        .eq('id', viewingRecipe.id)
+        .select()
+        .single();
+      if (error) throw error;
+
+      await loadHouseholdAndData(session!.user.id);
+      if (updated) {
+        setViewingRecipe(updated as Recipe);
+        loadRecipeVersions(updated.id);
+      }
+      setStatusMsg(`Restored ${ver.version} as ${nextVersion}.`);
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Restore failed');
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function createHousehold(e: React.FormEvent) {
@@ -616,6 +925,136 @@ export function App() {
       setStatusMsg(`Saved "${saved.title}". Tap the card to view ingredients & method.`);
     } catch (e: any) {
       setStatusMsg(e?.message || 'Capture failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleParseLongText(e: React.FormEvent) {
+    e.preventDefault();
+    if (!household || !longText.trim()) return;
+    setBusy('Parsing recipe text with Gemini...');
+    setStatusMsg(null);
+    try {
+      const { data: parsed, error } = await supabase.functions.invoke('capture-recipe', {
+        body: { rawText: longText.trim() },
+      });
+      if (error) throw error;
+
+      const { data: saved, error: insErr } = await supabase
+        .from('recipes')
+        .insert({
+          household_id: household.id,
+          title: parsed.title || 'Untitled Spec',
+          description: parsed.description || '',
+          source_url: null,
+          active_mins: parsed.active_mins || 20,
+          total_mins: parsed.total_mins || 35,
+          base_portions: parsed.base_portions || 2,
+          is_batch_cookable: Boolean(parsed.is_batch_cookable),
+          ingredients: parsed.ingredients || [],
+          steps: parsed.steps || [],
+        })
+        .select()
+        .single();
+      if (insErr) throw insErr;
+
+      setLongText('');
+      setShowWriteModal(false);
+      setSelectedRecipeId(saved.id);
+      await loadHouseholdAndData(session!.user.id);
+      openRecipe(saved as Recipe);
+      setStatusMsg(`Saved "${saved.title}".`);
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Capture failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSaveManualRecipe(e: React.FormEvent) {
+    e.preventDefault();
+    if (!household || !manTitle.trim()) return;
+    setBusy('Saving manual recipe...');
+    setStatusMsg(null);
+    try {
+      const ingredients = manIngredientsText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [mainPart, ...prepParts] = line.split(',');
+          const prep = prepParts.join(',').trim();
+          const m = mainPart.trim().match(/^(\d+(?:\.\d+)?)\s*(kg|g|ml|l|tbsp|tsp|tins?|jars?|packs?|bags?|bottles?|bunches?|cloves?|slices?|cm)?\s+(.+)$/i);
+          if (m) {
+            return {
+              qty: Number(m[1]) || 1,
+              unit: (m[2] || '').trim(),
+              name: m[3].trim(),
+              prep: prep || undefined,
+              aisle: 'Other',
+              is_pantry: false,
+            };
+          }
+          return {
+            qty: 1,
+            unit: '',
+            name: mainPart.trim(),
+            prep: prep || undefined,
+            aisle: 'Other',
+            is_pantry: false,
+          };
+        });
+
+      const steps: MethodStep[] = manStepsText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line, idx) => {
+          const durMatch = line.match(/\((\d+)\s*m(?:in(?:s)?)?\)/i);
+          const duration_mins = durMatch ? Number(durMatch[1]) : 5;
+          const cleanText = line.replace(/\s*\(\d+\s*m(?:in(?:s)?)?\)/i, '').trim();
+          return {
+            step_num: idx + 1,
+            text: cleanText || line,
+            duration_mins,
+            active: true,
+            parallel: false,
+          };
+        });
+
+      const { data: saved, error: insErr } = await supabase
+        .from('recipes')
+        .insert({
+          household_id: household.id,
+          title: manTitle.trim(),
+          description: manDesc.trim(),
+          source_url: null,
+          active_mins: Math.max(1, Number(manActiveMins) || 20),
+          total_mins: Math.max(1, Number(manTotalMins) || 35),
+          base_portions: Math.max(1, Number(manPortions) || 2),
+          is_batch_cookable: false,
+          ingredients,
+          steps,
+        })
+        .select()
+        .single();
+      if (insErr) throw insErr;
+
+      setManTitle('');
+      setManDesc('');
+      setManPortions('2');
+      setManActiveMins('20');
+      setManTotalMins('35');
+      setManIngredientsText('');
+      setManStepsText('');
+      setShowWriteModal(false);
+      setSelectedRecipeId(saved.id);
+      await loadHouseholdAndData(session!.user.id);
+      openRecipe(saved as Recipe);
+      setStatusMsg(`Saved "${saved.title}".`);
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Could not save recipe');
     } finally {
       setBusy(null);
     }
@@ -1234,7 +1673,9 @@ export function App() {
       (i) => i.name.trim().toLowerCase() === q || (q.length >= 4 && (i.name.toLowerCase().includes(q) || q.includes(i.name.toLowerCase())))
     );
     if (invMatch) {
-      const matchedZone = activeZones.find((z) => z.id === invMatch.zone_id || z.kind === invMatch.zone);
+      const matchedZone =
+        (invMatch.zone_id ? activeZones.find((z) => z.id === invMatch.zone_id) : undefined) ||
+        activeZones.find((z) => z.kind === invMatch.zone);
       if (matchedZone) {
         return {
           zone: matchedZone,
@@ -1346,7 +1787,7 @@ export function App() {
 
   async function sendInventoryToDocket(item: InventoryItem) {
     if (!household) return;
-    await supabase.from('docket_items').insert({
+    const { error } = await supabase.from('docket_items').insert({
       household_id: household.id,
       week_start: shopFrom,
       name: item.name,
@@ -1357,18 +1798,115 @@ export function App() {
       checked: false,
       source: 'inventory',
     });
+    if (error) {
+      setStatusMsg(`Could not add "${item.name}" to Docket: ${error.message}`);
+      return;
+    }
     if (session?.user?.id) await loadHouseholdAndData(session.user.id);
     setStatusMsg(`Added "${item.name}" to current shop Docket.`);
   }
 
-  // ---- SERVICE MODE ----
+  // ---- SERVICE MODE (MULTI-DISH EXPEDITER) ----
+  function openDishInService(recipe: Recipe, customPortions?: number, streamLabel?: string) {
+    setServiceTicket([
+      {
+        ticketId: `${recipe.id}-${Date.now()}`,
+        recipeId: recipe.id,
+        serveTime,
+        portions: customPortions || recipe.base_portions || 2,
+        streamLabel,
+      },
+    ]);
+    setSelectedRecipeId(recipe.id);
+    setDoneSteps({});
+    setExpeditedPlan(null);
+    setTab('service');
+  }
+
+  function loadDayIntoService(isoDate: string) {
+    const entries = plan.filter((p) => p.plan_date === isoDate && Boolean(p.recipe_id) && !p.is_leftover_chain);
+    if (!entries.length) {
+      setStatusMsg(`No recipe meals planned on ${formatDayLabel(isoDate)}.`);
+      return;
+    }
+    const nextTicket: ServiceDish[] = entries.map((p, idx) => ({
+      ticketId: `${p.id}-${idx}`,
+      recipeId: p.recipe_id!,
+      serveTime: p.serve_time || serveTime,
+      portions: p.portions || 2,
+      streamLabel: resolveStreamLabel(p.stream_id),
+    }));
+    setServiceTicket(nextTicket);
+    setSelectedRecipeId(nextTicket[0].recipeId);
+    setDoneSteps({});
+    setExpeditedPlan(null);
+    setTab('service');
+    setStatusMsg(`Loaded ${nextTicket.length} dish(es) from ${formatDayLabel(isoDate)} into Service Mode.`);
+  }
+
+  function addDishToTicket(recipeId: string) {
+    const rec = recipes.find((r) => r.id === recipeId);
+    if (!rec) return;
+    setServiceTicket((prev) => [
+      ...prev,
+      {
+        ticketId: `${rec.id}-${Date.now()}`,
+        recipeId: rec.id,
+        serveTime,
+        portions: rec.base_portions || 2,
+      },
+    ]);
+    if (!selectedRecipeId) setSelectedRecipeId(rec.id);
+    setAddDishRecipeId('');
+    setExpeditedPlan(null);
+  }
+
+  function updateTicketDish(ticketId: string, patch: Partial<ServiceDish>) {
+    setServiceTicket((prev) => prev.map((d) => (d.ticketId === ticketId ? { ...d, ...patch } : d)));
+    setExpeditedPlan(null);
+  }
+
+  function removeTicketDish(ticketId: string) {
+    setServiceTicket((prev) => prev.filter((d) => d.ticketId !== ticketId));
+    setExpeditedPlan(null);
+  }
+
+  function getDishDurationMins(recipeId: string): number {
+    const rec = recipes.find((r) => r.id === recipeId);
+    if (!rec) return 30;
+    const stepsSum = (rec.steps || []).reduce((sum, s) => sum + (Number(s.duration_mins) || 0), 0);
+    return stepsSum > 0 ? stepsSum : (rec.total_mins || 30);
+  }
+
+  function applyMasterServeTime(nextTime: string) {
+    setServiceTimingMode('serve_at');
+    setServeTime(nextTime);
+    setServiceTicket((prev) => prev.map((d) => ({ ...d, serveTime: nextTime })));
+    setExpeditedPlan(null);
+  }
+
+  function applyStartTime(nextStart: string) {
+    setServiceTimingMode('start_now');
+    setStartTime(nextStart);
+    const maxMins = effectiveTicket.reduce((max, d) => Math.max(max, getDishDurationMins(d.recipeId)), 0) || 30;
+    const calcServe = addMinutesToHHMM(nextStart, maxMins);
+    setServeTime(calcServe);
+    setServiceTicket((prev) => prev.map((d) => ({ ...d, serveTime: calcServe })));
+    setExpeditedPlan(null);
+  }
+
+  function startCookingNow() {
+    applyStartTime(getCurrentTimeHHMM());
+  }
+
   async function logCookSession(e: React.FormEvent) {
     e.preventDefault();
-    if (!household || !selectedRecipeId) return;
-    const rec = recipes.find((r) => r.id === selectedRecipeId);
+    const targetId = selectedRecipeId || effectiveTicket[0]?.recipeId;
+    if (!household || !targetId) return;
+    const rec = recipes.find((r) => r.id === targetId);
     await supabase.from('cook_logs').insert({
       household_id: household.id,
-      recipe_id: selectedRecipeId,
+      recipe_id: targetId,
       cooked_by: session!.user.id,
       recipe_version: rec?.version || 'v1.0',
       notes: cookNote || 'Cooked on schedule.',
@@ -1397,15 +1935,120 @@ export function App() {
     [recipes, selectedRecipeId]
   );
 
-  const activeRecipeLogs = useMemo(
-    () => (activeRecipe ? cookLogs.filter((l) => l.recipe_id === activeRecipe.id) : []),
-    [cookLogs, activeRecipe]
+  const effectiveTicket = useMemo<ServiceDish[]>(() => {
+    if (serviceTicket.length > 0) return serviceTicket;
+    if (activeRecipe) {
+      return [
+        {
+          ticketId: `default-${activeRecipe.id}`,
+          recipeId: activeRecipe.id,
+          serveTime,
+          portions: activeRecipe.base_portions || 2,
+        },
+      ];
+    }
+    return [];
+  }, [serviceTicket, activeRecipe, serveTime]);
+
+  const ticketRecipeIds = useMemo(
+    () => Array.from(new Set(effectiveTicket.map((d) => d.recipeId))),
+    [effectiveTicket]
   );
 
-  const timedSteps = useMemo(() => {
-    if (!activeRecipe?.steps?.length) return [];
-    return buildServeTimeSchedule(activeRecipe.steps, serveTime);
-  }, [activeRecipe, serveTime]);
+  const activeRecipeLogs = useMemo(() => {
+    const targetId = selectedRecipeId || effectiveTicket[0]?.recipeId;
+    return targetId ? cookLogs.filter((l) => l.recipe_id === targetId) : [];
+  }, [cookLogs, selectedRecipeId, effectiveTicket]);
+
+  const mergedSteps = useMemo<ExpeditedStep[]>(() => {
+    const all: ExpeditedStep[] = [];
+    for (const dish of effectiveTicket) {
+      const rec = recipes.find((r) => r.id === dish.recipeId);
+      if (!rec?.steps?.length) continue;
+      const sched = buildServeTimeSchedule(rec.steps, dish.serveTime || serveTime);
+      for (const s of sched) {
+        all.push({
+          key: `${dish.ticketId}-${s.step_num}`,
+          clock_start: s.clock_start,
+          clock_end: s.clock_end,
+          duration_mins: s.duration_mins,
+          dishTitle: rec.title,
+          streamLabel: dish.streamLabel,
+          text: s.text,
+        });
+      }
+    }
+    return all.sort((a, b) => a.clock_start.localeCompare(b.clock_start));
+  }, [effectiveTicket, recipes, serveTime]);
+
+  const displaySteps = expeditedPlan ? expeditedPlan.steps : mergedSteps;
+
+  async function runOptimizeService() {
+    if (!effectiveTicket.length) return;
+    const dishesPayload = effectiveTicket
+      .map((dish) => {
+        const rec = recipes.find((r) => r.id === dish.recipeId);
+        if (!rec) return null;
+        return {
+          title: rec.title,
+          stream_label: dish.streamLabel || 'Main',
+          serve_time: dish.serveTime || serveTime,
+          portions: dish.portions,
+          base_portions: rec.base_portions || 2,
+          active_mins: rec.active_mins,
+          total_mins: rec.total_mins,
+          ingredients: rec.ingredients || [],
+          steps: rec.steps || [],
+        };
+      })
+      .filter(Boolean);
+
+    if (!dishesPayload.length) return;
+
+    setBusy(`Expediting ${dishesPayload.length} dish(es) with Gemini...`);
+    setStatusMsg(null);
+    try {
+      const { data, error } = await supabase.functions.invoke('plan-service', {
+        body: {
+          timing_mode: serviceTimingMode,
+          start_time: serviceTimingMode === 'start_now' ? startTime : null,
+          dishes: dishesPayload,
+          kit: {
+            ovens: kitOvens,
+            hob_rings: kitHobs,
+            air_fryer: kitAirFryer,
+            bbq_grill: kitBbq,
+            sous_vide: kitSousVide,
+          },
+        },
+      });
+      if (error) throw error;
+
+      const aiSteps: ExpeditedStep[] = (Array.isArray(data?.steps) ? data.steps : []).map((s: any, idx: number) => ({
+        key: `ai-${idx}`,
+        clock_start: String(s.clock_start || ''),
+        clock_end: String(s.clock_end || ''),
+        duration_mins: Number(s.duration_mins) || 5,
+        dishTitle: String(s.dish_title || 'Service'),
+        streamLabel: s.stream_label ? String(s.stream_label) : undefined,
+        text: String(s.text || ''),
+        equipment: s.equipment ? String(s.equipment) : undefined,
+        isCompromise: Boolean(s.is_compromise),
+      }));
+
+      setExpeditedPlan({
+        summary: String(data?.summary || 'Service schedule optimized.'),
+        compromises: Array.isArray(data?.compromises) ? data.compromises : [],
+        steps: aiSteps,
+      });
+      setDoneSteps({});
+      setStatusMsg('AI Expediter built your coordinated firing schedule.');
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Expediter failed. Make sure plan-service Edge Function is deployed.');
+    } finally {
+      setBusy(null);
+    }
+  }
 
   const scopedDocket = useMemo(() => {
     if (showAllDocket) return docket;
@@ -1441,7 +2084,9 @@ export function App() {
         (i.name.toLowerCase().includes(q) || q.includes(i.name.toLowerCase()))
     );
     if (!hit) return null;
-    const z = activeZones.find((zn) => zn.id === hit.zone_id || zn.kind === hit.zone);
+    const z =
+      (hit.zone_id ? activeZones.find((zn) => zn.id === hit.zone_id) : undefined) ||
+      activeZones.find((zn) => zn.kind === hit.zone);
     return z?.name || hit.zone || 'In stock';
   }
 
@@ -1534,13 +2179,37 @@ export function App() {
           <form className="nb-card" style={{ padding: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleCaptureRecipe}>
             <input
               className="nb-input"
-              style={{ flex: 1, minWidth: 200 }}
+              style={{ flex: 1, minWidth: 180 }}
               value={captureInput}
-              onChange={(e) => setCaptureInput(e.target.value)}
-              placeholder="Paste URL or type/dictate recipe text..."
+              onChange={(e) => {
+                const val = e.target.value;
+                if ((val.includes('\n') || val.length > 140) && !/^https?:\/\//i.test(val.trim())) {
+                  setLongText(val);
+                  setCaptureInput('');
+                  setWriteMode('ai');
+                  setShowWriteModal(true);
+                  return;
+                }
+                setCaptureInput(val);
+              }}
+              placeholder="Paste recipe URL..."
             />
-            <button className="nb-btn primary" type="submit" disabled={Boolean(busy)}>
-              + Capture
+            <button className="nb-btn primary" type="submit" disabled={Boolean(busy) || !captureInput.trim()}>
+              + URL
+            </button>
+            <button
+              type="button"
+              className="nb-btn"
+              disabled={Boolean(busy)}
+              onClick={() => {
+                if (captureInput.trim() && !/^https?:\/\//i.test(captureInput.trim())) {
+                  setLongText(captureInput);
+                  setCaptureInput('');
+                }
+                setShowWriteModal(true);
+              }}
+            >
+              ✎ Write / Paste
             </button>
             <label
               className="nb-btn tape"
@@ -1607,11 +2276,7 @@ export function App() {
                     <button
                       className="nb-btn primary"
                       style={{ marginLeft: 'auto' }}
-                      onClick={() => {
-                        setSelectedRecipeId(r.id);
-                        setDoneSteps({});
-                        setTab('service');
-                      }}
+                      onClick={() => openDishInService(r)}
                     >
                       Serve
                     </button>
@@ -1789,11 +2454,23 @@ export function App() {
                         </span>
                       )}
                     </div>
-                    {dayEvents.some((e) => e.impacts_dinner) && (
-                      <span className="mono" style={{ fontSize: 10, padding: '2px 6px', background: 'var(--danger)', color: '#fff' }}>
-                        DINNER IMPACT
-                      </span>
-                    )}
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      {dayEvents.some((e) => e.impacts_dinner) && (
+                        <span className="mono" style={{ fontSize: 10, padding: '2px 6px', background: 'var(--danger)', color: '#fff' }}>
+                          DINNER IMPACT
+                        </span>
+                      )}
+                      {dayEntries.some((e) => Boolean(e.recipe_id) && !e.is_leftover_chain) && (
+                        <button
+                          type="button"
+                          className="nb-btn tape"
+                          style={{ padding: '2px 8px', fontSize: 10 }}
+                          onClick={() => loadDayIntoService(isoDate)}
+                        >
+                          🔥 Serve Day
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* MEALS SECTION */}
@@ -2102,7 +2779,7 @@ export function App() {
                             <input type="checkbox" checked={item.checked} onChange={() => toggleDocket(item)} style={{ width: 17, height: 17 }} />
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                               <span className={item.checked ? 'checked-strike' : ''}>
-                                {item.qty ? <span className="mono" style={{ fontSize: 12, fontWeight: 700 }}>{formatQty(item.qty)}{item.unit || ''} </span> : null}
+                                {item.qty ? <span className="mono" style={{ fontSize: 12, fontWeight: 700 }}>{formatQty(item.qty)}{item.unit ? ` ${item.unit}` : ''} </span> : null}
                                 {item.name}
                               </span>
                               {item.notes && (
@@ -2421,52 +3098,282 @@ export function App() {
         );
       })()}
 
-      {/* SERVICE MODE */}
+      {/* SERVICE MODE (MULTI-DISH EXPEDITER) */}
       {tab === 'service' && (
         <section className="nb-card dot-grid" style={{ padding: 14, display: 'grid', gap: 14 }}>
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'end' }}>
-            <label className="mono" style={{ fontSize: 10, fontWeight: 700, flex: 1, minWidth: 190, display: 'grid', gap: 4 }}>
-              RECIPE
+          {/* Service Ticket Header */}
+          <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <strong className="stamped" style={{ fontSize: 11, color: 'var(--tape)' }}>
+                  SERVICE TICKET ({effectiveTicket.length} DISH{effectiveTicket.length === 1 ? '' : 'ES'})
+                </strong>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>
+                  COMBINE MAINS, SIDES OR KIDS &amp; ADULTS ON ONE FIRING BOARD
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button type="button" className="nb-btn" onClick={() => loadDayIntoService(todayISO)}>
+                  Load Today&apos;s Plan
+                </button>
+                <button
+                  type="button"
+                  className={`nb-btn ${serviceTimingMode === 'start_now' ? 'tape' : ''}`}
+                  onClick={startCookingNow}
+                >
+                  ▶ Start Now
+                </button>
+                {serviceTimingMode === 'start_now' ? (
+                  <>
+                    <label className="mono" style={{ fontSize: 10, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 4 }}>
+                      START:
+                      <input
+                        className="nb-input mono"
+                        type="time"
+                        style={{ width: 88, padding: '3px 4px', fontSize: 12 }}
+                        value={startTime}
+                        onChange={(e) => applyStartTime(e.target.value)}
+                      />
+                    </label>
+                    <span className="tape-tag">EST. SERVE {serveTime}</span>
+                  </>
+                ) : (
+                  <label className="mono" style={{ fontSize: 10, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 4 }}>
+                    ALL SERVE:
+                    <input
+                      className="nb-input mono"
+                      type="time"
+                      style={{ width: 92, padding: '3px 4px', fontSize: 12 }}
+                      value={serveTime}
+                      onChange={(e) => applyMasterServeTime(e.target.value)}
+                    />
+                  </label>
+                )}
+              </div>
+            </div>
+
+            {/* Active Dishes on Ticket */}
+            {effectiveTicket.length > 0 && (
+              <div style={{ display: 'grid', gap: 6 }}>
+                {effectiveTicket.map((dish) => {
+                  const rec = recipes.find((r) => r.id === dish.recipeId);
+                  if (!rec) return null;
+                  const isManaged = serviceTicket.some((d) => d.ticketId === dish.ticketId);
+                  return (
+                    <div
+                      key={dish.ticketId}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        paddingBottom: 6,
+                        borderBottom: '1px solid var(--rule)',
+                        fontSize: 13,
+                      }}
+                    >
+                      <div style={{ flex: '1 1 160px', cursor: 'pointer' }} onClick={() => openRecipe(rec)}>
+                        {dish.streamLabel && <span className="tape-tag" style={{ marginRight: 6 }}>{dish.streamLabel}</span>}
+                        <strong>{rec.title}</strong>{' '}
+                        <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>({rec.version})</span>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <label className="mono" style={{ fontSize: 10, display: 'flex', alignItems: 'center', gap: 3 }}>
+                          SERVE
+                          <input
+                            type="time"
+                            className="nb-input mono"
+                            style={{ width: 88, padding: '2px 4px', fontSize: 11 }}
+                            value={dish.serveTime}
+                            onChange={(e) => {
+                              if (isManaged) {
+                                updateTicketDish(dish.ticketId, { serveTime: e.target.value });
+                              } else {
+                                setServiceTicket([{ ...dish, serveTime: e.target.value }]);
+                                setExpeditedPlan(null);
+                              }
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="nb-btn"
+                          style={{ padding: '1px 6px', fontSize: 10 }}
+                          onClick={() => {
+                            const nextP = Math.max(1, dish.portions - 1);
+                            if (isManaged) updateTicketDish(dish.ticketId, { portions: nextP });
+                            else setServiceTicket([{ ...dish, portions: nextP }]);
+                          }}
+                        >
+                          −
+                        </button>
+                        <span className="mono" style={{ fontSize: 11, minWidth: 22, textAlign: 'center' }}>{dish.portions}p</span>
+                        <button
+                          type="button"
+                          className="nb-btn"
+                          style={{ padding: '1px 6px', fontSize: 10 }}
+                          onClick={() => {
+                            const nextP = dish.portions + 1;
+                            if (isManaged) updateTicketDish(dish.ticketId, { portions: nextP });
+                            else setServiceTicket([{ ...dish, portions: nextP }]);
+                          }}
+                        >
+                          +
+                        </button>
+                        {isManaged && (
+                          <button
+                            type="button"
+                            className="nb-btn danger"
+                            style={{ padding: '2px 6px', fontSize: 10 }}
+                            onClick={() => removeTicketDish(dish.ticketId)}
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Add Another Dish / Side */}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
               <select
                 className="nb-input"
-                value={selectedRecipeId}
-                onChange={(e) => {
-                  setSelectedRecipeId(e.target.value);
-                  setDoneSteps({});
-                }}
+                style={{ flex: '1 1 180px', padding: '5px 6px', fontSize: 12 }}
+                value={addDishRecipeId}
+                onChange={(e) => setAddDishRecipeId(e.target.value)}
               >
+                <option value="">+ Add side dish or second meal...</option>
                 {recipes.map((r) => (
                   <option key={r.id} value={r.id}>{r.title} ({r.version})</option>
                 ))}
               </select>
-            </label>
-            <label className="mono" style={{ fontSize: 10, fontWeight: 700, display: 'grid', gap: 4 }}>
-              SERVE TIME
-              <input className="nb-input mono" type="time" value={serveTime} onChange={(e) => setServeTime(e.target.value)} />
-            </label>
+              <button
+                type="button"
+                className="nb-btn primary"
+                disabled={!addDishRecipeId}
+                onClick={() => {
+                  if (serviceTicket.length === 0 && effectiveTicket.length > 0) {
+                    const rec = recipes.find((r) => r.id === addDishRecipeId);
+                    if (rec) {
+                      setServiceTicket([
+                        ...effectiveTicket,
+                        { ticketId: `${rec.id}-${Date.now()}`, recipeId: rec.id, serveTime, portions: rec.base_portions || 2 },
+                      ]);
+                      setAddDishRecipeId('');
+                      setExpeditedPlan(null);
+                    }
+                  } else {
+                    addDishToTicket(addDishRecipeId);
+                  }
+                }}
+              >
+                + Add Dish
+              </button>
+            </div>
+
+            {/* Kitchen Kit + AI Expediter Bar */}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', paddingTop: 8, borderTop: '1px dashed var(--rule)' }}>
+              <span className="mono" style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 700 }}>KIT:</span>
+              <button type="button" className="nb-btn" style={{ padding: '3px 7px', fontSize: 10 }} onClick={() => setKitOvens((o) => (o === 1 ? 2 : 1))}>
+                {kitOvens} Oven{kitOvens > 1 ? 's' : ''}
+              </button>
+              <button type="button" className="nb-btn" style={{ padding: '3px 7px', fontSize: 10 }} onClick={() => setKitHobs((h) => (h === 4 ? 2 : h === 2 ? 5 : 4))}>
+                {kitHobs} Hobs
+              </button>
+              <button type="button" className={`nb-btn ${kitAirFryer ? 'primary' : ''}`} style={{ padding: '3px 7px', fontSize: 10 }} onClick={() => setKitAirFryer((v) => !v)}>
+                Air Fryer
+              </button>
+              <button type="button" className={`nb-btn ${kitBbq ? 'primary' : ''}`} style={{ padding: '3px 7px', fontSize: 10 }} onClick={() => setKitBbq((v) => !v)}>
+                BBQ / Grill
+              </button>
+              <button type="button" className={`nb-btn ${kitSousVide ? 'primary' : ''}`} style={{ padding: '3px 7px', fontSize: 10 }} onClick={() => setKitSousVide((v) => !v)}>
+                Sous-Vide
+              </button>
+
+              <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
+                {expeditedPlan && (
+                  <button type="button" className="nb-btn" style={{ padding: '4px 8px', fontSize: 10 }} onClick={() => setExpeditedPlan(null)}>
+                    Reset
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="nb-btn tape"
+                  disabled={Boolean(busy) || effectiveTicket.length === 0}
+                  onClick={runOptimizeService}
+                >
+                  ★ Optimize Service
+                </button>
+              </div>
+            </div>
           </div>
 
-          {activeRecipe && (activeRecipe.ingredients || []).length > 0 && (
-            <div className="nb-card" style={{ padding: 12 }}>
-              <strong className="stamped" style={{ fontSize: 10, color: 'var(--tape)' }}>MISE EN PLACE</strong>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 4, marginTop: 8, fontSize: 12 }}>
-                {activeRecipe.ingredients.map((ing, i) => (
-                  <div key={i}>
-                    <span className="mono" style={{ fontWeight: 700 }}>{formatQty(ing.qty)} {ing.unit}</span> {ing.name}
-                    {ing.prep ? <span style={{ color: 'var(--muted)' }}> ({ing.prep})</span> : ''}
-                  </div>
-                ))}
+          {/* AI Expediter Conflict & Compromise Callouts */}
+          {expeditedPlan && (
+            <div className="nb-card" style={{ padding: 12, background: 'var(--amber-bg)', display: 'grid', gap: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <strong className="stamped" style={{ fontSize: 11, color: 'var(--amber-ink)' }}>
+                  ★ AI EXPEDITER BRIEF
+                </strong>
+                <span className="tape-tag amber">OPTIMIZED SCHEDULE</span>
               </div>
+              <div style={{ fontSize: 13 }}>{expeditedPlan.summary}</div>
+              {expeditedPlan.compromises.length > 0 && (
+                <div style={{ display: 'grid', gap: 6, marginTop: 2 }}>
+                  {expeditedPlan.compromises.map((c, idx) => (
+                    <div key={idx} style={{ background: '#FFFDF8', borderLeft: '3px solid var(--amber-ink)', padding: '6px 9px', fontSize: 12 }}>
+                      <strong className="mono" style={{ fontSize: 11 }}>{c.title}:</strong> {c.detail}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
-          {timedSteps.length > 0 ? (
+          {/* Unified Mise en Place */}
+          {effectiveTicket.length > 0 && (
+            <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
+              <strong className="stamped" style={{ fontSize: 10, color: 'var(--tape)' }}>
+                MISE EN PLACE {effectiveTicket.length > 1 ? `(${effectiveTicket.length} DISHES)` : ''}
+              </strong>
+              {effectiveTicket.map((dish) => {
+                const rec = recipes.find((r) => r.id === dish.recipeId);
+                if (!rec || !(rec.ingredients || []).length) return null;
+                const scale = dish.portions / (rec.base_portions || 2);
+                return (
+                  <div key={dish.ticketId} style={{ display: 'grid', gap: 4 }}>
+                    {effectiveTicket.length > 1 && (
+                      <div className="mono" style={{ fontSize: 10, fontWeight: 700, color: 'var(--muted)', borderBottom: '1px dotted var(--rule)', paddingBottom: 2 }}>
+                        {rec.title.toUpperCase()} · {dish.portions}P (SERVE {dish.serveTime})
+                      </div>
+                    )}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))', gap: 4, fontSize: 12 }}>
+                      {rec.ingredients.map((ing, i) => (
+                        <div key={i}>
+                          <span className="mono" style={{ fontWeight: 700 }}>{formatQty(ing.qty * scale)} {ing.unit}</span> {ing.name}
+                          {ing.prep ? <span style={{ color: 'var(--muted)' }}> ({ing.prep})</span> : ''}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Interleaved / Expedited Firing Timeline */}
+          {displaySteps.length > 0 ? (
             <div style={{ display: 'grid', gap: 8 }}>
-              {timedSteps.map((s) => {
-                const isDone = Boolean(doneSteps[s.step_num]);
+              {displaySteps.map((s) => {
+                const isDone = Boolean(doneSteps[s.key]);
                 return (
                   <label
-                    key={s.step_num}
+                    key={s.key}
                     className="nb-card"
                     style={{
                       padding: 12,
@@ -2475,18 +3382,28 @@ export function App() {
                       alignItems: 'flex-start',
                       cursor: 'pointer',
                       opacity: isDone ? 0.55 : 1,
+                      background: s.isCompromise ? '#FFFBF0' : undefined,
                     }}
                   >
                     <input
                       type="checkbox"
                       checked={isDone}
-                      onChange={() => setDoneSteps((prev) => ({ ...prev, [s.step_num]: !isDone }))}
+                      onChange={() => setDoneSteps((prev) => ({ ...prev, [s.key]: !isDone }))}
                       style={{ marginTop: 3, width: 17, height: 17 }}
                     />
-                    <div style={{ display: 'grid', gap: 2 }}>
-                      <strong className="mono" style={{ fontSize: 11, color: 'var(--tape)' }}>
-                        {s.clock_start}–{s.clock_end} ({s.duration_mins}m)
-                      </strong>
+                    <div style={{ display: 'grid', gap: 3, flex: 1 }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                        <strong className="mono" style={{ fontSize: 11, color: 'var(--tape)' }}>
+                          {s.clock_start}{s.clock_end ? `–${s.clock_end}` : ''} ({s.duration_mins}m)
+                        </strong>
+                        {(effectiveTicket.length > 1 || expeditedPlan) && (
+                          <span className="tape-tag">{s.dishTitle}</span>
+                        )}
+                        {s.streamLabel && <span className="tape-tag amber">{s.streamLabel}</span>}
+                        {s.equipment && (
+                          <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>[{s.equipment}]</span>
+                        )}
+                      </div>
                       <span className={isDone ? 'checked-strike' : ''} style={{ fontSize: 13 }}>{s.text}</span>
                     </div>
                   </label>
@@ -2494,17 +3411,41 @@ export function App() {
               })}
             </div>
           ) : (
-            <p style={{ fontSize: 12, color: 'var(--muted)', margin: 0 }}>No timed steps on this recipe yet.</p>
+            <p style={{ fontSize: 12, color: 'var(--muted)', margin: 0 }}>
+              Add a dish above or tap &quot;Load Today&apos;s Plan&quot; to build your firing schedule.
+            </p>
           )}
 
+          {/* Cook's Log Bar (with Dish Selector when multiple dishes active) */}
           <form onSubmit={logCookSession} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <input className="nb-input" style={{ flex: 1, minWidth: 200 }} value={cookNote} onChange={(e) => setCookNote(e.target.value)} placeholder="Cook's Log note (e.g. cut salt 20%, 2 mins less)..." />
+            {ticketRecipeIds.length > 1 && (
+              <select
+                className="nb-input"
+                style={{ width: 185, fontSize: 12 }}
+                value={selectedRecipeId || ticketRecipeIds[0]}
+                onChange={(e) => setSelectedRecipeId(e.target.value)}
+              >
+                {ticketRecipeIds.map((rid) => {
+                  const r = recipes.find((x) => x.id === rid);
+                  return r ? <option key={rid} value={rid}>{r.title}</option> : null;
+                })}
+              </select>
+            )}
+            <input
+              className="nb-input"
+              style={{ flex: 1, minWidth: 200 }}
+              value={cookNote}
+              onChange={(e) => setCookNote(e.target.value)}
+              placeholder="Cook's Log note (e.g. cut salt 20%, 2 mins less)..."
+            />
             <button className="nb-btn primary" type="submit">Log Cook</button>
           </form>
 
           {activeRecipeLogs.length > 0 && (
             <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 6 }}>
-              <strong className="stamped" style={{ fontSize: 10, color: 'var(--muted)' }}>PREVIOUS COOK NOTES</strong>
+              <strong className="stamped" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                PREVIOUS COOK NOTES {activeRecipe ? `· ${activeRecipe.title.toUpperCase()}` : ''}
+              </strong>
               {activeRecipeLogs.map((l) => (
                 <div key={l.id} style={{ fontSize: 12, borderBottom: '1px solid var(--rule)', paddingBottom: 4 }}>
                   <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
@@ -2594,6 +3535,57 @@ export function App() {
                 </ol>
               </div>
 
+              {/* Revision History & Recent Cook Notes */}
+              <div style={{ borderTop: '1px dashed var(--rule)', paddingTop: 10, display: 'grid', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="nb-btn"
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                    onClick={() => setShowHistory((v) => !v)}
+                  >
+                    {showHistory ? '▾ Hide History' : `▸ Revision History (${recipeVersions.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    className="nb-btn"
+                    style={{ fontSize: 10, padding: '3px 8px' }}
+                    onClick={() => startEditRecipe(viewingRecipe)}
+                  >
+                    ✎ Edit / Bump Version
+                  </button>
+                </div>
+
+                {showHistory && (
+                  <div style={{ background: '#F7F4ED', padding: 10, display: 'grid', gap: 6 }}>
+                    {versionsTableMissing ? (
+                      <div className="mono" style={{ fontSize: 10, color: 'var(--danger)' }}>
+                        Run supabase/migrations/20270101_v6_recipe_versions.sql in Supabase SQL Editor to enable version snapshots.
+                      </div>
+                    ) : recipeVersions.length === 0 ? (
+                      <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                        No previous versions saved yet. Tap "Edit / Bump Version" to create a revision.
+                      </div>
+                    ) : (
+                      recipeVersions.map((ver) => (
+                        <div key={ver.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, borderBottom: '1px solid var(--rule)', paddingBottom: 5, fontSize: 12 }}>
+                          <div>
+                            <span className="tape-tag">{ver.version}</span>{' '}
+                            <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                              {new Date(ver.created_at).toLocaleDateString('en-GB')}
+                            </span>
+                            {ver.change_note && <div style={{ fontSize: 11, marginTop: 2 }}>{ver.change_note}</div>}
+                          </div>
+                          <button type="button" className="nb-btn" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => restoreRecipeVersion(ver)}>
+                            Restore
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 10, borderTop: '1px solid var(--rule)', alignItems: 'center' }}>
                 <input
                   type="date"
@@ -2614,10 +3606,10 @@ export function App() {
                 <button
                   className="nb-btn primary"
                   onClick={() => {
-                    setSelectedRecipeId(viewingRecipe.id);
-                    setDoneSteps({});
+                    const rec = viewingRecipe;
+                    const p = viewPortions;
                     setViewingRecipe(null);
-                    setTab('service');
+                    openDishInService(rec, p);
                   }}
                 >
                   Serve
@@ -2634,6 +3626,272 @@ export function App() {
           </div>
         );
       })()}
+
+      {/* EDIT / VERSION RECIPE MODAL */}
+      {editingRecipe && (() => {
+        const recentLogs = cookLogs.filter((l) => l.recipe_id === editingRecipe.id).slice(0, 3);
+        const nextMinor = bumpVersion(editingRecipe.version, 'minor');
+        const nextMajor = bumpVersion(editingRecipe.version, 'major');
+        return (
+          <div
+            onClick={() => setEditingRecipe(null)}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(26, 26, 24, 0.72)',
+              display: 'grid',
+              placeItems: 'center',
+              padding: 14,
+              zIndex: 120,
+            }}
+          >
+            <div
+              className="nb-card"
+              onClick={(e) => e.stopPropagation()}
+              style={{ width: '100%', maxWidth: 660, maxHeight: '92vh', overflowY: 'auto', padding: 16, display: 'grid', gap: 12 }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 18 }}>Edit Spec · {editingRecipe.version}</h2>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                    TWEAK INGREDIENTS, TIMINGS &amp; BUMP VERSION
+                  </div>
+                </div>
+                <button type="button" className="nb-btn" onClick={() => setEditingRecipe(null)}>✕</button>
+              </div>
+
+              {recentLogs.length > 0 && (
+                <div style={{ background: 'var(--amber-bg)', padding: 10, display: 'grid', gap: 4 }}>
+                  <strong className="stamped" style={{ fontSize: 10, color: 'var(--amber-ink)' }}>RECENT COOK&apos;S LOG NOTES</strong>
+                  {recentLogs.map((l) => (
+                    <div key={l.id} style={{ fontSize: 12 }}>
+                      <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                        {new Date(l.created_at).toLocaleDateString('en-GB')} ({l.recipe_version || 'v1.0'}):
+                      </span>{' '}
+                      {l.notes}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <form onSubmit={handleSaveEditedRecipe} style={{ display: 'grid', gap: 10 }}>
+                <input
+                  className="nb-input"
+                  style={{ fontSize: 15, fontWeight: 600 }}
+                  required
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  placeholder="Recipe title"
+                />
+                <input
+                  className="nb-input"
+                  value={editDesc}
+                  onChange={(e) => setEditDesc(e.target.value)}
+                  placeholder="Short description"
+                />
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 2, flex: 1, minWidth: 85 }}>
+                    PORTIONS
+                    <input className="nb-input mono" type="number" min={1} value={editPortions} onChange={(e) => setEditPortions(e.target.value)} />
+                  </label>
+                  <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 2, flex: 1, minWidth: 85 }}>
+                    ACTIVE (MINS)
+                    <input className="nb-input mono" type="number" min={1} value={editActiveMins} onChange={(e) => setEditActiveMins(e.target.value)} />
+                  </label>
+                  <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 2, flex: 1, minWidth: 85 }}>
+                    TOTAL (MINS)
+                    <input className="nb-input mono" type="number" min={1} value={editTotalMins} onChange={(e) => setEditTotalMins(e.target.value)} />
+                  </label>
+                </div>
+
+                <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 4 }}>
+                  INGREDIENTS (ONE PER LINE — QTY UNIT NAME, PREP)
+                  <textarea
+                    className="nb-textarea"
+                    rows={6}
+                    value={editIngredientsText}
+                    onChange={(e) => setEditIngredientsText(e.target.value)}
+                  />
+                </label>
+
+                <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 4 }}>
+                  METHOD (ONE STEP PER LINE — ADD (10m) FOR TIMINGS)
+                  <textarea
+                    className="nb-textarea"
+                    rows={6}
+                    value={editStepsText}
+                    onChange={(e) => setEditStepsText(e.target.value)}
+                  />
+                </label>
+
+                <div style={{ background: '#F7F4ED', padding: 10, display: 'grid', gap: 8, border: '1px solid var(--rule)' }}>
+                  <strong className="stamped" style={{ fontSize: 10, color: 'var(--tape)' }}>VERSIONING</strong>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button type="button" className={`nb-btn ${editSaveMode === 'fix' ? 'primary' : ''}`} onClick={() => setEditSaveMode('fix')}>
+                      Save Fix ({editingRecipe.version})
+                    </button>
+                    <button type="button" className={`nb-btn ${editSaveMode === 'minor' ? 'primary' : ''}`} onClick={() => setEditSaveMode('minor')}>
+                      Minor Bump ({nextMinor})
+                    </button>
+                    <button type="button" className={`nb-btn ${editSaveMode === 'major' ? 'primary' : ''}`} onClick={() => setEditSaveMode('major')}>
+                      Major Overhaul ({nextMajor})
+                    </button>
+                  </div>
+                  {editSaveMode !== 'fix' && (
+                    <input
+                      className="nb-input"
+                      value={editChangeNote}
+                      onChange={(e) => setEditChangeNote(e.target.value)}
+                      placeholder="Change note (e.g. Cut salt 20%, swapped white miso for red)"
+                    />
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                  <button type="button" className="nb-btn" onClick={() => setEditingRecipe(null)}>Cancel</button>
+                  <button type="submit" className="nb-btn tape" disabled={Boolean(busy) || !editTitle.trim()}>
+                    ✓ Save {editSaveMode === 'fix' ? editingRecipe.version : editSaveMode === 'minor' ? nextMinor : nextMajor}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* WRITE / PASTE RECIPE NOTEBOOK MODAL */}
+      {showWriteModal && (
+        <div
+          onClick={() => setShowWriteModal(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(26, 26, 24, 0.65)',
+            display: 'grid',
+            placeItems: 'center',
+            padding: 14,
+            zIndex: 110,
+          }}
+        >
+          <div
+            className="nb-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: '100%', maxWidth: 660, maxHeight: '92vh', overflowY: 'auto', padding: 16, display: 'grid', gap: 12 }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18 }}>New Recipe Sheet</h2>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                  PASTE CAPTIONS, DICTATE, OR TYPE A MANUAL SPEC
+                </div>
+              </div>
+              <button type="button" className="nb-btn" onClick={() => setShowWriteModal(false)}>✕</button>
+            </div>
+
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className={`nb-btn ${writeMode === 'ai' ? 'primary' : ''}`}
+                onClick={() => setWriteMode('ai')}
+              >
+                ★ AI Parse (Paste / Dictate)
+              </button>
+              <button
+                type="button"
+                className={`nb-btn ${writeMode === 'manual' ? 'primary' : ''}`}
+                onClick={() => setWriteMode('manual')}
+              >
+                ✎ Manual Spec
+              </button>
+            </div>
+
+            {writeMode === 'ai' ? (
+              <form onSubmit={handleParseLongText} style={{ display: 'grid', gap: 10 }}>
+                <textarea
+                  className="nb-textarea"
+                  rows={11}
+                  autoFocus
+                  value={longText}
+                  onChange={(e) => setLongText(e.target.value)}
+                  placeholder={"Paste an Instagram caption, blog text, or tap your keyboard mic to dictate...\n\nExample:\nMiso butter pasta for 2. 200g rigatoni, 40g butter, 1 tbsp white miso, 50g parmesan. Boil pasta 10 mins, melt butter with miso and pasta water, toss together."}
+                />
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                    {longText.trim().length} chars · Converts to UK metric &amp; timed steps
+                  </span>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button type="button" className="nb-btn" onClick={() => setShowWriteModal(false)}>Cancel</button>
+                    <button type="submit" className="nb-btn tape" disabled={Boolean(busy) || !longText.trim()}>
+                      ★ Parse &amp; Save
+                    </button>
+                  </div>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleSaveManualRecipe} style={{ display: 'grid', gap: 10 }}>
+                <input
+                  className="nb-input"
+                  style={{ fontSize: 15, fontWeight: 600 }}
+                  autoFocus
+                  required
+                  value={manTitle}
+                  onChange={(e) => setManTitle(e.target.value)}
+                  placeholder="Recipe title (e.g. Sunday Sourdough Focaccia)"
+                />
+                <input
+                  className="nb-input"
+                  value={manDesc}
+                  onChange={(e) => setManDesc(e.target.value)}
+                  placeholder="Short note / description (optional)"
+                />
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 2, flex: 1, minWidth: 85 }}>
+                    PORTIONS
+                    <input className="nb-input mono" type="number" min={1} value={manPortions} onChange={(e) => setManPortions(e.target.value)} />
+                  </label>
+                  <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 2, flex: 1, minWidth: 85 }}>
+                    ACTIVE (MINS)
+                    <input className="nb-input mono" type="number" min={1} value={manActiveMins} onChange={(e) => setManActiveMins(e.target.value)} />
+                  </label>
+                  <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 2, flex: 1, minWidth: 85 }}>
+                    TOTAL (MINS)
+                    <input className="nb-input mono" type="number" min={1} value={manTotalMins} onChange={(e) => setManTotalMins(e.target.value)} />
+                  </label>
+                </div>
+
+                <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 4 }}>
+                  INGREDIENTS (ONE PER LINE — QTY UNIT NAME, PREP)
+                  <textarea
+                    className="nb-textarea"
+                    rows={5}
+                    value={manIngredientsText}
+                    onChange={(e) => setManIngredientsText(e.target.value)}
+                    placeholder={"200g rigatoni\n40g unsalted butter, cubed\n1 tbsp white miso\n50g parmesan, finely grated"}
+                  />
+                </label>
+
+                <label className="mono" style={{ fontSize: 10, display: 'grid', gap: 4 }}>
+                  METHOD (ONE STEP PER LINE — ADD (10m) FOR TIMINGS)
+                  <textarea
+                    className="nb-textarea"
+                    rows={5}
+                    value={manStepsText}
+                    onChange={(e) => setManStepsText(e.target.value)}
+                    placeholder={"Boil salted water and cook pasta until al dente (10m)\nWhisk butter, miso and a ladle of pasta water in a warm pan (2m)\nToss pasta and parmesan through the glaze (1m)"}
+                  />
+                </label>
+
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                  <button type="button" className="nb-btn" onClick={() => setShowWriteModal(false)}>Cancel</button>
+                  <button type="submit" className="nb-btn tape" disabled={Boolean(busy) || !manTitle.trim()}>
+                    ✓ Save Spec
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* SCAN SHELF REVIEW MODAL */}
       {scannedItems && (
