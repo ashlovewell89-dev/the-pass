@@ -6,12 +6,32 @@ import { buildServeTimeSchedule, type MethodStep } from './lib/kitchen-logic';
 
 type Tab = 'archive' | 'plan' | 'docket' | 'inventory' | 'service';
 type ZoneKind = 'fridge' | 'freezer' | 'cupboard' | 'pantry' | 'other';
-type PlanStream = 'shared' | 'us' | 'kids';
+type InvStatusFilter = 'all' | 'attention' | 'out';
 
 interface Household {
   id: string;
   name: string;
   calendar_ics_urls: string[];
+}
+
+interface PlanStream {
+  id: string;
+  household_id: string;
+  name: string;
+  default_portions: number;
+  sort_order: number;
+  archived: boolean;
+}
+
+interface PrepTask {
+  id: string;
+  household_id: string;
+  prep_date: string;
+  title: string;
+  recipe_id: string | null;
+  target_time: string | null;
+  notes: string | null;
+  completed: boolean;
 }
 
 interface StorageZone {
@@ -56,28 +76,62 @@ interface InventoryItem {
   status: 'stocked' | 'fresh' | 'use_soon' | 'low' | 'out';
   quantity: number | null;
   unit: string | null;
+  expiry_date?: string | null;
+  notes?: string | null;
 }
 
 interface DocketItem {
   id: string;
+  week_start?: string | null;
   name: string;
   qty: number | null;
   unit: string | null;
   aisle: string;
   checked: boolean;
   is_pantry: boolean;
+  source?: string | null;
+  notes?: string | null;
 }
 
 interface PlanEntry {
   id: string;
   plan_date: string;
-  stream_id: PlanStream | string;
+  stream_id: string;
   recipe_id: string | null;
   off_menu_title: string | null;
   portions: number;
   is_leftover_chain: boolean;
   serve_time: string | null;
 }
+
+interface ScannedItem {
+  id: string;
+  name: string;
+  quantity: number;
+  unit: string;
+  status: InventoryItem['status'];
+  zone_id: string;
+  notes: string;
+}
+
+interface PutAwayItem {
+  docket_id: string;
+  name: string;
+  quantity: number;
+  unit: string;
+  zone_id: string;
+  status: InventoryItem['status'];
+  reason: string;
+  include: boolean;
+}
+
+const FALLBACK_STREAMS: PlanStream[] = [
+  { id: 'shared', household_id: '', name: 'Shared', default_portions: 4, sort_order: 1, archived: false },
+  { id: 'us', household_id: '', name: 'Adults', default_portions: 2, sort_order: 2, archived: false },
+  { id: 'kids', household_id: '', name: 'Kids', default_portions: 3, sort_order: 3, archived: false },
+];
+
+const COMMON_UNITS = ['item', 'portions', 'g', 'kg', 'ml', 'L', 'tin', 'jar', 'pack', 'bag', 'bottle', 'bunch'];
 
 function toLocalISO(d: Date): string {
   const year = d.getFullYear();
@@ -123,6 +177,12 @@ function formatDayLabel(isoDate: string): string {
   return dt.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
 }
 
+function formatShortDay(isoDate: string): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  return dt.toLocaleDateString('en-GB', { weekday: 'short' });
+}
+
 function formatDayWithYear(isoDate: string): string {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(y, (m || 1) - 1, d || 1);
@@ -132,6 +192,48 @@ function formatDayWithYear(isoDate: string): string {
 function formatQty(qty: number): string {
   if (!Number.isFinite(qty)) return '';
   return Number.isInteger(qty) ? String(qty) : String(Math.round(qty * 10) / 10);
+}
+
+function normalizeKey(name: string, unit: string): string {
+  const cleanName = name.trim().toLowerCase().replace(/\s+/g, ' ');
+  const cleanUnit = (unit || '').trim().toLowerCase();
+  return `${cleanName}|${cleanUnit}`;
+}
+
+function daysBetweenISO(fromISO: string, toISO: string): number {
+  const [y1, m1, d1] = fromISO.split('-').map(Number);
+  const [y2, m2, d2] = toISO.split('-').map(Number);
+  const t1 = Date.UTC(y1, (m1 || 1) - 1, d1 || 1);
+  const t2 = Date.UTC(y2, (m2 || 1) - 1, d2 || 1);
+  return Math.round((t2 - t1) / 86400000);
+}
+
+// Parse quick bulk-catalog lines like "Tinned tomatoes x4", "500g Basmati rice", "2 jars pesto"
+function parseBulkLine(raw: string, defaultUnit: string): { name: string; quantity: number; unit: string } | null {
+  const line = raw.trim();
+  if (!line) return null;
+
+  // Pattern A: "Item name x4" or "Item name * 4"
+  const tailQty = line.match(/^(.+?)\s+[x*]\s*(\d+(?:\.\d+)?)$/i);
+  if (tailQty) {
+    return { name: tailQty[1].trim(), quantity: Number(tailQty[2]) || 1, unit: defaultUnit };
+  }
+
+  // Pattern B: "500g Rice" or "1.5 kg Flour" or "2 tins Chickpeas"
+  const leadQty = line.match(/^(\d+(?:\.\d+)?)\s*(kg|g|ml|l|tins?|jars?|packs?|bags?|bottles?|bunches?|portions?)\s+(.+)$/i);
+  if (leadQty) {
+    const rawUnit = leadQty[2].toLowerCase().replace(/s$/, '');
+    const unit = rawUnit === 'l' ? 'L' : rawUnit === 'bunche' ? 'bunch' : rawUnit;
+    return { name: leadQty[3].trim(), quantity: Number(leadQty[1]) || 1, unit };
+  }
+
+  // Pattern C: "3 Avocados"
+  const leadNum = line.match(/^(\d+(?:\.\d+)?)\s+(.+)$/);
+  if (leadNum) {
+    return { name: leadNum[2].trim(), quantity: Number(leadNum[1]) || 1, unit: defaultUnit };
+  }
+
+  return { name: line, quantity: 1, unit: defaultUnit };
 }
 
 export function App() {
@@ -144,6 +246,10 @@ export function App() {
 
   const [recipes, setRecipes] = useState<Recipe[]>([]);
   const [cookLogs, setCookLogs] = useState<CookLog[]>([]);
+  const [streams, setStreams] = useState<PlanStream[]>([]);
+  const [streamsTableMissing, setStreamsTableMissing] = useState(false);
+  const [prepTasks, setPrepTasks] = useState<PrepTask[]>([]);
+  const [prepTableMissing, setPrepTableMissing] = useState(false);
   const [zones, setZones] = useState<StorageZone[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [docket, setDocket] = useState<DocketItem[]>([]);
@@ -159,27 +265,46 @@ export function App() {
   const [busy, setBusy] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  // Inventory & zone management
+  // Plan week navigation, stream manager, per-day meal & prep add
+  const todayISO = useMemo(() => formatLocalDateISO(0), []);
+  const [weekStartISO, setWeekStartISO] = useState<string>(() => getMondayOfWeek(formatLocalDateISO(0)));
+  const [showStreamManager, setShowStreamManager] = useState(false);
+  const [newStreamName, setNewStreamName] = useState('');
+  const [newStreamPortions, setNewStreamPortions] = useState('2');
+  const [dayRecipeChoice, setDayRecipeChoice] = useState<Record<string, string>>({});
+  const [offMenuInputs, setOffMenuInputs] = useState<Record<string, string>>({});
+  const [dayStreamChoice, setDayStreamChoice] = useState<Record<string, string>>({});
+  const [prepTitleInputs, setPrepTitleInputs] = useState<Record<string, string>>({});
+  const [prepTimeInputs, setPrepTimeInputs] = useState<Record<string, string>>({});
+  const [prepRecipeInputs, setPrepRecipeInputs] = useState<Record<string, string>>({});
+
+  // Docket / Shopping window states
+  const [shopFrom, setShopFrom] = useState<string>(() => getMondayOfWeek(formatLocalDateISO(0)));
+  const [shopTo, setShopTo] = useState<string>(() => addDaysISO(getMondayOfWeek(formatLocalDateISO(0)), 6));
+  const [docketName, setDocketName] = useState('');
+  const [docketAisle, setDocketAisle] = useState('Produce');
+  const [hidePantry, setHidePantry] = useState(true);
+  const [showAllDocket, setShowAllDocket] = useState(false);
+
+  // Inventory & zone management (polished for kitchen cataloging)
   const [invName, setInvName] = useState('');
   const [invZoneId, setInvZoneId] = useState<string>('');
-  const [invStatus, setInvStatus] = useState<InventoryItem['status']>('fresh');
+  const [invStatus, setInvStatus] = useState<InventoryItem['status']>('stocked');
   const [invQty, setInvQty] = useState('1');
+  const [invUnit, setInvUnit] = useState('item');
+  const [invExpiry, setInvExpiry] = useState('');
+  const [invNotes, setInvNotes] = useState('');
+  const [showBulkCatalog, setShowBulkCatalog] = useState(false);
+  const [bulkText, setBulkText] = useState('');
+  const [scannedItems, setScannedItems] = useState<ScannedItem[] | null>(null);
+  const [putAwayItems, setPutAwayItems] = useState<PutAwayItem[] | null>(null);
+  const [editingInvId, setEditingInvId] = useState<string | null>(null);
   const [showZoneManager, setShowZoneManager] = useState(false);
   const [newZoneName, setNewZoneName] = useState('');
   const [newZoneKind, setNewZoneKind] = useState<ZoneKind>('fridge');
   const [selectedZoneFilter, setSelectedZoneFilter] = useState<string>('all');
+  const [invStatusFilter, setInvStatusFilter] = useState<InvStatusFilter>('all');
   const [invSearch, setInvSearch] = useState('');
-
-  // Plan week navigation & inline off-menu inputs
-  const todayISO = useMemo(() => formatLocalDateISO(0), []);
-  const [weekStartISO, setWeekStartISO] = useState<string>(() => getMondayOfWeek(formatLocalDateISO(0)));
-  const [offMenuInputs, setOffMenuInputs] = useState<Record<string, string>>({});
-  const [offMenuStreams, setOffMenuStreams] = useState<Record<string, PlanStream>>({});
-
-  // Docket form
-  const [docketName, setDocketName] = useState('');
-  const [docketAisle, setDocketAisle] = useState('Produce');
-  const [hidePantry, setHidePantry] = useState(true);
 
   // Service mode
   const [selectedRecipeId, setSelectedRecipeId] = useState<string>('');
@@ -193,6 +318,18 @@ export function App() {
   );
 
   const weekInfo = useMemo(() => getISOWeekInfo(weekStartISO), [weekStartISO]);
+
+  const activeStreams = useMemo(() => {
+    const live = streams.filter((s) => !s.archived);
+    return live.length > 0 ? live : FALLBACK_STREAMS;
+  }, [streams]);
+
+  function resolveStreamLabel(streamId: string): string {
+    const match =
+      streams.find((s) => s.id === streamId || s.name.toLowerCase() === streamId.toLowerCase()) ||
+      FALLBACK_STREAMS.find((s) => s.id === streamId || s.name.toLowerCase() === streamId.toLowerCase());
+    return match ? match.name : streamId;
+  }
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -217,8 +354,10 @@ export function App() {
     }
 
     const hid = membership.household_id;
-    const [hhRes, zoneRes, recRes, invRes, docRes, planRes, logRes] = await Promise.all([
+    const [hhRes, streamRes, prepRes, zoneRes, recRes, invRes, docRes, planRes, logRes] = await Promise.all([
       supabase.from('households').select('*').eq('id', hid).single(),
+      supabase.from('plan_streams').select('*').eq('household_id', hid).order('sort_order').order('name'),
+      supabase.from('prep_tasks').select('*').eq('household_id', hid).order('prep_date').order('created_at'),
       supabase.from('storage_zones').select('*').eq('household_id', hid).order('sort_order').order('name'),
       supabase.from('recipes').select('*').eq('household_id', hid).order('created_at', { ascending: false }),
       supabase.from('inventory_items').select('*').eq('household_id', hid).order('name'),
@@ -228,11 +367,28 @@ export function App() {
     ]);
 
     if (hhRes.data) setHousehold(hhRes.data);
+
+    if (streamRes.error) {
+      setStreamsTableMissing(true);
+      setStreams([]);
+    } else {
+      setStreamsTableMissing(false);
+      setStreams((streamRes.data as PlanStream[]) || []);
+    }
+
+    if (prepRes.error) {
+      setPrepTableMissing(true);
+      setPrepTasks([]);
+    } else {
+      setPrepTableMissing(false);
+      setPrepTasks((prepRes.data as PrepTask[]) || []);
+    }
+
     const loadedZones = (zoneRes.data as StorageZone[]) || [];
     setZones(loadedZones);
-    const active = loadedZones.filter((z) => !z.archived);
-    if (active.length && !active.some((z) => z.id === invZoneId)) {
-      setInvZoneId(active[0].id);
+    const activeZ = loadedZones.filter((z) => !z.archived);
+    if (activeZ.length && !activeZ.some((z) => z.id === invZoneId)) {
+      setInvZoneId(activeZ[0].id);
     }
 
     setRecipes((recRes.data as Recipe[]) || []);
@@ -247,15 +403,15 @@ export function App() {
 
     if (hhRes.data?.calendar_ics_urls?.length) {
       const now = new Date();
-      const weekStart = new Date(now);
-      weekStart.setDate(now.getDate() - 1);
-      const weekEnd = new Date(now);
-      weekEnd.setDate(now.getDate() + 14);
+      const ws = new Date(now);
+      ws.setDate(now.getDate() - 1);
+      const we = new Date(now);
+      we.setDate(now.getDate() + 14);
       const { data: calData } = await supabase.functions.invoke('fetch-calendar', {
         body: {
           icsUrls: hhRes.data.calendar_ics_urls,
-          weekStart: weekStart.toISOString(),
-          weekEnd: weekEnd.toISOString(),
+          weekStart: ws.toISOString(),
+          weekEnd: we.toISOString(),
         },
       });
       if (calData?.events) setCalEvents(calData.events);
@@ -268,6 +424,8 @@ export function App() {
 
     const channel = supabase
       .channel('pass-live-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'plan_streams' }, () => loadHouseholdAndData(session.user.id))
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'prep_tasks' }, () => loadHouseholdAndData(session.user.id))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'storage_zones' }, () => loadHouseholdAndData(session.user.id))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'docket_items' }, () => loadHouseholdAndData(session.user.id))
       .on('postgres_changes', { event: '*', schema: 'public', table: 'meal_plan_entries' }, () => loadHouseholdAndData(session.user.id))
@@ -278,6 +436,17 @@ export function App() {
       supabase.removeChannel(channel);
     };
   }, [session?.user?.id]);
+
+  // Keep the add-item zone dropdown synced when filtering by a specific zone during cataloging
+  function selectZoneTab(zoneId: string) {
+    setSelectedZoneFilter(zoneId);
+    if (zoneId !== 'all') {
+      setInvZoneId(zoneId);
+      const z = zones.find((x) => x.id === zoneId);
+      if (z?.kind === 'freezer') setInvUnit('portions');
+      else if (invUnit === 'portions') setInvUnit('item');
+    }
+  }
 
   function openRecipe(r: Recipe) {
     setViewingRecipe(r);
@@ -305,10 +474,17 @@ export function App() {
       });
       if (memErr) throw memErr;
 
-      await supabase.from('storage_zones').insert([
-        { household_id: hh.id, name: 'Fridge', kind: 'fridge', sort_order: 1, archived: false },
-        { household_id: hh.id, name: 'Freezer', kind: 'freezer', sort_order: 2, archived: false },
-        { household_id: hh.id, name: 'Cupboard', kind: 'cupboard', sort_order: 3, archived: false },
+      await Promise.all([
+        supabase.from('storage_zones').insert([
+          { household_id: hh.id, name: 'Fridge', kind: 'fridge', sort_order: 1, archived: false },
+          { household_id: hh.id, name: 'Freezer', kind: 'freezer', sort_order: 2, archived: false },
+          { household_id: hh.id, name: 'Cupboard', kind: 'cupboard', sort_order: 3, archived: false },
+        ]),
+        supabase.from('plan_streams').insert([
+          { household_id: hh.id, name: 'Shared', default_portions: 4, sort_order: 1, archived: false },
+          { household_id: hh.id, name: 'Adults', default_portions: 2, sort_order: 2, archived: false },
+          { household_id: hh.id, name: 'Kids', default_portions: 3, sort_order: 3, archived: false },
+        ]),
       ]);
 
       await loadHouseholdAndData(session.user.id);
@@ -320,6 +496,90 @@ export function App() {
     }
   }
 
+  // ---- STREAM CRUD ----
+  async function addStream(e: React.FormEvent) {
+    e.preventDefault();
+    if (!household || !newStreamName.trim()) return;
+    const nextOrder = streams.reduce((max, s) => Math.max(max, s.sort_order), 0) + 1;
+    const { error } = await supabase.from('plan_streams').insert({
+      household_id: household.id,
+      name: newStreamName.trim(),
+      default_portions: Math.max(1, Number(newStreamPortions) || 2),
+      sort_order: nextOrder,
+      archived: false,
+    });
+    if (error) {
+      setStatusMsg(`Could not add stream: ${error.message}`);
+      return;
+    }
+    setNewStreamName('');
+    setNewStreamPortions('2');
+    await loadHouseholdAndData(session!.user.id);
+  }
+
+  async function updateStream(stream: PlanStream, patch: Partial<Pick<PlanStream, 'name' | 'default_portions' | 'archived'>>) {
+    await supabase.from('plan_streams').update(patch).eq('id', stream.id);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+  }
+
+  async function shiftStreamOrder(stream: PlanStream, delta: -1 | 1) {
+    const active = streams.filter((s) => !s.archived);
+    const idx = active.findIndex((s) => s.id === stream.id);
+    const swap = active[idx + delta];
+    if (!swap) return;
+    await Promise.all([
+      supabase.from('plan_streams').update({ sort_order: swap.sort_order }).eq('id', stream.id),
+      supabase.from('plan_streams').update({ sort_order: stream.sort_order }).eq('id', swap.id),
+    ]);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+  }
+
+  // ---- PREP TASKS CRUD ----
+  async function addPrepTask(isoDate: string) {
+    if (!household) return;
+    const title = (prepTitleInputs[isoDate] || '').trim();
+    const linkedRecId = prepRecipeInputs[isoDate] || '';
+    const linkedRec = recipes.find((r) => r.id === linkedRecId) || null;
+    const finalTitle = title || (linkedRec ? `Prep: ${linkedRec.title}` : '');
+    if (!finalTitle) return;
+
+    const { error } = await supabase.from('prep_tasks').insert({
+      household_id: household.id,
+      prep_date: isoDate,
+      title: finalTitle,
+      recipe_id: linkedRec ? linkedRec.id : null,
+      target_time: (prepTimeInputs[isoDate] || '').trim() || null,
+      completed: false,
+    });
+    if (error) {
+      setStatusMsg(`Could not add prep task: ${error.message}`);
+      return;
+    }
+
+    setPrepTitleInputs((prev) => ({ ...prev, [isoDate]: '' }));
+    setPrepTimeInputs((prev) => ({ ...prev, [isoDate]: '' }));
+    setPrepRecipeInputs((prev) => ({ ...prev, [isoDate]: '' }));
+    await loadHouseholdAndData(session!.user.id);
+  }
+
+  async function togglePrepTask(task: PrepTask) {
+    await supabase.from('prep_tasks').update({ completed: !task.completed }).eq('id', task.id);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+  }
+
+  async function movePrepTaskDate(task: PrepTask, deltaDays: number) {
+    const nextDate = addDaysISO(task.prep_date, deltaDays);
+    await supabase.from('prep_tasks').update({ prep_date: nextDate }).eq('id', task.id);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+    setStatusMsg(`Moved "${task.title}" to ${formatDayLabel(nextDate)}.`);
+  }
+
+  async function deletePrepTask(id: string) {
+    await supabase.from('prep_tasks').delete().eq('id', id);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+  }
+
+  // ---- RECIPES ----
   async function handleCaptureRecipe(e: React.FormEvent) {
     e.preventDefault();
     if (!household || !captureInput.trim()) return;
@@ -459,62 +719,65 @@ export function App() {
     }
   }
 
-  async function addToPlan(recipe: Recipe, streamId: PlanStream, targetDate?: string, customPortions?: number) {
+  // ---- PLAN ----
+  async function addToPlan(recipe: Recipe, stream: PlanStream, targetDate?: string, customPortions?: number) {
     if (!household) return;
     const planDate = targetDate || (upcomingDates.includes(todayISO) ? todayISO : upcomingDates[0]);
-    const portions = customPortions || (streamId === 'kids' ? 3 : recipe.base_portions || 2);
-    const scaleFactor = portions / (recipe.base_portions || 2);
-
-    await supabase.from('meal_plan_entries').insert({
-      household_id: household.id,
-      plan_date: planDate,
-      stream_id: streamId,
-      recipe_id: recipe.id,
-      portions,
-      serve_time: '19:30',
-    });
-
-    const rows = (recipe.ingredients || []).map((ing) => ({
-      household_id: household.id,
-      week_start: weekStartISO,
-      name: ing.name,
-      qty: ing.qty ? Math.round(ing.qty * scaleFactor * 10) / 10 : null,
-      unit: ing.unit,
-      aisle: ing.aisle || 'Other',
-      is_pantry: Boolean(ing.is_pantry),
-      checked: false,
-      source: 'plan',
-    }));
-    if (rows.length) await supabase.from('docket_items').insert(rows);
-
-    await loadHouseholdAndData(session!.user.id);
-    setStatusMsg(`Added "${recipe.title}" (${portions}p · ${streamId.toUpperCase()}) to ${formatDayLabel(planDate)} & Docket.`);
-  }
-
-  async function addOffMenuEntry(isoDate: string) {
-    if (!household) return;
-    const title = (offMenuInputs[isoDate] || '').trim();
-    if (!title) return;
-    const streamId = offMenuStreams[isoDate] || 'shared';
+    const portions = customPortions || stream.default_portions || recipe.base_portions || 2;
 
     const { error } = await supabase.from('meal_plan_entries').insert({
       household_id: household.id,
-      plan_date: isoDate,
-      stream_id: streamId,
-      recipe_id: null,
-      off_menu_title: title,
-      portions: streamId === 'kids' ? 3 : 2,
+      plan_date: planDate,
+      stream_id: stream.name,
+      recipe_id: recipe.id,
+      portions,
       is_leftover_chain: false,
       serve_time: '19:30',
     });
-
     if (error) {
       setStatusMsg(error.message);
       return;
     }
-    setOffMenuInputs((prev) => ({ ...prev, [isoDate]: '' }));
+
     await loadHouseholdAndData(session!.user.id);
-    setStatusMsg(`Added "${title}" to ${formatDayLabel(isoDate)}.`);
+    setStatusMsg(`Planned "${recipe.title}" (${portions}p · ${stream.name}) on ${formatDayLabel(planDate)}.`);
+  }
+
+  async function addDayPlanEntry(isoDate: string) {
+    if (!household) return;
+    const chosenStreamId = dayStreamChoice[isoDate] || activeStreams[0]?.id || 'shared';
+    const stream = activeStreams.find((s) => s.id === chosenStreamId) || activeStreams[0];
+    const selectedRecId = dayRecipeChoice[isoDate] || '';
+    const offTitle = (offMenuInputs[isoDate] || '').trim();
+
+    if (!selectedRecId && !offTitle) return;
+
+    const rec = recipes.find((r) => r.id === selectedRecId) || null;
+
+    const { error } = await supabase.from('meal_plan_entries').insert({
+      household_id: household.id,
+      plan_date: isoDate,
+      stream_id: stream.name,
+      recipe_id: rec ? rec.id : null,
+      off_menu_title: rec ? null : offTitle,
+      portions: stream.default_portions || rec?.base_portions || 2,
+      is_leftover_chain: false,
+      serve_time: '19:30',
+    });
+    if (error) {
+      setStatusMsg(error.message);
+      return;
+    }
+
+    setOffMenuInputs((prev) => ({ ...prev, [isoDate]: '' }));
+    setDayRecipeChoice((prev) => ({ ...prev, [isoDate]: '' }));
+    await loadHouseholdAndData(session!.user.id);
+    setStatusMsg(`Added "${rec?.title || offTitle}" (${stream.name}) to ${formatDayLabel(isoDate)}.`);
+  }
+
+  async function updatePlanEntry(entryId: string, patch: Partial<Pick<PlanEntry, 'portions' | 'is_leftover_chain' | 'plan_date'>>) {
+    await supabase.from('meal_plan_entries').update(patch).eq('id', entryId);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
   }
 
   async function removePlanEntry(entryId: string) {
@@ -527,19 +790,29 @@ export function App() {
     setBusy(`Drafting W${weekInfo.week} (${weekInfo.year}) with Gemini...`);
     try {
       const { data, error } = await supabase.functions.invoke('draft-week', {
-        body: { weekDates: upcomingDates, recipes, inventory, calendarEvents: calEvents },
+        body: {
+          weekDates: upcomingDates,
+          streams: activeStreams.map((s) => ({ name: s.name, default_portions: s.default_portions })),
+          recipes,
+          inventory,
+          calendarEvents: calEvents,
+        },
       });
       if (error) throw error;
 
-      const entries = (data?.days || []).map((d: any) => ({
-        household_id: household.id,
-        plan_date: d.plan_date,
-        stream_id: d.stream_id || 'shared',
-        recipe_id: d.recipe_id || null,
-        off_menu_title: d.off_menu_title || null,
-        portions: d.stream_id === 'kids' ? 3 : 2,
-        is_leftover_chain: Boolean(d.is_leftover_chain),
-      }));
+      const defaultStream = activeStreams[0];
+      const entries = (data?.days || []).map((d: any) => {
+        const matched = activeStreams.find((s) => s.name.toLowerCase() === String(d.stream_id || '').toLowerCase()) || defaultStream;
+        return {
+          household_id: household.id,
+          plan_date: d.plan_date,
+          stream_id: matched?.name || d.stream_id || 'Shared',
+          recipe_id: d.recipe_id || null,
+          off_menu_title: d.off_menu_title || null,
+          portions: matched?.default_portions || 2,
+          is_leftover_chain: Boolean(d.is_leftover_chain),
+        };
+      });
       if (entries.length) {
         await supabase.from('meal_plan_entries').insert(entries);
       }
@@ -553,6 +826,149 @@ export function App() {
     }
   }
 
+  // ---- DOCKET / SHOPPING LIST ----
+  const mealsInShopWindow = useMemo(
+    () =>
+      plan.filter(
+        (p) =>
+          p.plan_date >= shopFrom &&
+          p.plan_date <= shopTo &&
+          Boolean(p.recipe_id) &&
+          !p.is_leftover_chain
+      ),
+    [plan, shopFrom, shopTo]
+  );
+
+  async function syncDocketFromPlan() {
+    if (!household) return;
+    setBusy(`Syncing shopping list (${formatDayLabel(shopFrom)} – ${formatDayLabel(shopTo)})...`);
+    try {
+      const previouslyChecked = new Set(
+        docket
+          .filter((d) => d.week_start === shopFrom && d.checked)
+          .map((d) => normalizeKey(d.name, d.unit || ''))
+      );
+
+      const merged = new Map<
+        string,
+        { name: string; qty: number; unit: string; aisle: string; is_pantry: boolean; days: Set<string> }
+      >();
+
+      for (const entry of mealsInShopWindow) {
+        const rec = recipes.find((r) => r.id === entry.recipe_id);
+        if (!rec) continue;
+        const scale = (entry.portions || rec.base_portions || 2) / (rec.base_portions || 2);
+        const dayTag = formatShortDay(entry.plan_date);
+
+        for (const ing of rec.ingredients || []) {
+          const key = normalizeKey(ing.name, ing.unit || '');
+          const scaledQty = (Number(ing.qty) || 0) * scale;
+          const existing = merged.get(key);
+          if (existing) {
+            existing.qty += scaledQty;
+            existing.days.add(dayTag);
+          } else {
+            merged.set(key, {
+              name: ing.name.trim(),
+              qty: scaledQty,
+              unit: (ing.unit || '').trim(),
+              aisle: ing.aisle || 'Other',
+              is_pantry: Boolean(ing.is_pantry),
+              days: new Set([dayTag]),
+            });
+          }
+        }
+      }
+
+      await supabase
+        .from('docket_items')
+        .delete()
+        .eq('household_id', household.id)
+        .eq('week_start', shopFrom)
+        .eq('source', 'plan');
+
+      const rows = Array.from(merged.entries()).map(([key, item]) => ({
+        household_id: household.id,
+        week_start: shopFrom,
+        name: item.name,
+        qty: item.qty > 0 ? Math.round(item.qty * 10) / 10 : null,
+        unit: item.unit || null,
+        aisle: item.aisle,
+        is_pantry: item.is_pantry,
+        checked: previouslyChecked.has(key),
+        source: 'plan',
+        notes: Array.from(item.days).join(', '),
+      }));
+
+      if (rows.length > 0) {
+        const { error: insErr } = await supabase.from('docket_items').insert(rows);
+        if (insErr) {
+          const fallbackRows = rows.map(({ notes: _n, ...rest }) => rest);
+          const { error: retryErr } = await supabase.from('docket_items').insert(fallbackRows);
+          if (retryErr) throw retryErr;
+        }
+      }
+
+      await loadHouseholdAndData(session!.user.id);
+      setStatusMsg(
+        rows.length > 0
+          ? `Synced ${rows.length} merged ingredients from ${mealsInShopWindow.length} planned meal(s).`
+          : `No recipe meals found between ${formatDayLabel(shopFrom)} and ${formatDayLabel(shopTo)}.`
+      );
+    } catch (e: any) {
+      setStatusMsg(e?.message || 'Sync failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function addDocketItem(e: React.FormEvent) {
+    e.preventDefault();
+    if (!household || !docketName.trim()) return;
+    await supabase.from('docket_items').insert({
+      household_id: household.id,
+      week_start: shopFrom,
+      name: docketName.trim(),
+      qty: 1,
+      unit: 'item',
+      aisle: docketAisle,
+      is_pantry: false,
+      checked: false,
+      source: 'manual',
+    });
+    setDocketName('');
+    await loadHouseholdAndData(session!.user.id);
+  }
+
+  async function toggleDocket(item: DocketItem) {
+    await supabase.from('docket_items').update({ checked: !item.checked }).eq('id', item.id);
+    await loadHouseholdAndData(session!.user.id);
+  }
+
+  async function deleteDocketItem(id: string) {
+    await supabase.from('docket_items').delete().eq('id', id);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+  }
+
+  async function clearCheckedDocket() {
+    if (!household) return;
+    const ids = scopedDocket.filter((d) => d.checked).map((d) => d.id);
+    if (!ids.length) return;
+    await supabase.from('docket_items').delete().in('id', ids);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+    setStatusMsg(`Cleared ${ids.length} ticked item(s).`);
+  }
+
+  async function resetCurrentShopDocket() {
+    if (!household) return;
+    const ids = scopedDocket.map((d) => d.id);
+    if (!ids.length) return;
+    await supabase.from('docket_items').delete().in('id', ids);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+    setStatusMsg('Cleared current shop list.');
+  }
+
+  // ---- ZONES / INVENTORY (POLISHED FOR CATALOGING) ----
   async function addZone(e: React.FormEvent) {
     e.preventDefault();
     if (!household || !newZoneName.trim()) return;
@@ -608,17 +1024,302 @@ export function App() {
     const legacyZone: 'freezer' | 'fridge' | 'cupboard' =
       chosen?.kind === 'freezer' ? 'freezer' : chosen?.kind === 'fridge' ? 'fridge' : 'cupboard';
 
-    await supabase.from('inventory_items').insert({
+    const payload: Record<string, any> = {
       household_id: household.id,
       name: invName.trim(),
       zone: legacyZone,
       zone_id: chosen?.id ?? null,
       status: invStatus,
       quantity: Number(invQty) || 1,
-      unit: chosen?.kind === 'freezer' ? 'portions' : 'item',
-    });
+      unit: invUnit || 'item',
+      expiry_date: invExpiry || null,
+      notes: invNotes.trim() || null,
+    };
+
+    const { error } = await supabase.from('inventory_items').insert(payload);
+    if (error) {
+      // Fallback if expiry_date/notes columns not yet migrated
+      const { expiry_date: _e, notes: _n, ...basic } = payload;
+      const { error: retryErr } = await supabase.from('inventory_items').insert(basic);
+      if (retryErr) {
+        setStatusMsg(retryErr.message);
+        return;
+      }
+    }
+
     setInvName('');
+    setInvQty('1');
+    setInvExpiry('');
+    setInvNotes('');
     await loadHouseholdAndData(session!.user.id);
+  }
+
+  async function handleBulkCatalog(e: React.FormEvent) {
+    e.preventDefault();
+    if (!household || !bulkText.trim()) return;
+    const chosen = zones.find((z) => z.id === invZoneId) || zones.find((z) => !z.archived);
+    const legacyZone: 'freezer' | 'fridge' | 'cupboard' =
+      chosen?.kind === 'freezer' ? 'freezer' : chosen?.kind === 'fridge' ? 'fridge' : 'cupboard';
+    const defaultUnit = chosen?.kind === 'freezer' ? 'portions' : 'item';
+
+    const rawLines = bulkText
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const rows = rawLines
+      .map((line) => parseBulkLine(line, defaultUnit))
+      .filter((x): x is { name: string; quantity: number; unit: string } => Boolean(x))
+      .map((parsed) => ({
+        household_id: household.id,
+        name: parsed.name,
+        zone: legacyZone,
+        zone_id: chosen?.id ?? null,
+        status: invStatus,
+        quantity: parsed.quantity,
+        unit: parsed.unit,
+      }));
+
+    if (!rows.length) return;
+    setBusy(`Adding ${rows.length} item(s) to ${chosen?.name || 'zone'}...`);
+    try {
+      const { error } = await supabase.from('inventory_items').insert(rows);
+      if (error) throw error;
+      setBulkText('');
+      setShowBulkCatalog(false);
+      await loadHouseholdAndData(session!.user.id);
+      setStatusMsg(`Cataloged ${rows.length} item(s) into ${chosen?.name || 'zone'}.`);
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Bulk add failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleScanInventoryPhoto(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !household) return;
+
+    const chosen = zones.find((z) => z.id === invZoneId) || activeZones[0];
+    setBusy(`Scanning ${chosen?.name || 'shelf'} photo with Gemini...`);
+    setStatusMsg(null);
+
+    try {
+      const { base64, mimeType } = await new Promise<{ base64: string; mimeType: string }>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Could not read image file'));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error('Invalid image file'));
+          img.onload = () => {
+            const maxDim = 1600;
+            const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(img.width * scale);
+            canvas.height = Math.round(img.height * scale);
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return reject(new Error('Canvas unavailable'));
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+            const [, rawBase64] = dataUrl.split(',');
+            resolve({ base64: rawBase64, mimeType: 'image/jpeg' });
+          };
+          img.src = String(reader.result);
+        };
+        reader.readAsDataURL(file);
+      });
+
+      const { data, error } = await supabase.functions.invoke('scan-inventory', {
+        body: {
+          imageBase64: base64,
+          mimeType,
+          zoneName: chosen?.name || 'Kitchen',
+          zoneKind: chosen?.kind || 'cupboard',
+        },
+      });
+      if (error) throw error;
+
+      const parsedItems = Array.isArray(data?.items) ? data.items : [];
+      if (!parsedItems.length) {
+        setStatusMsg('No clear food items spotted in that photo. Try a closer shot.');
+        return;
+      }
+
+      setScannedItems(
+        parsedItems.map((it: any, idx: number) => ({
+          id: `${Date.now()}-${idx}`,
+          name: String(it.name || '').trim(),
+          quantity: Math.max(1, Number(it.quantity) || 1),
+          unit: COMMON_UNITS.includes(it.unit) ? it.unit : (chosen?.kind === 'freezer' ? 'portions' : 'item'),
+          status: (['stocked', 'fresh', 'use_soon', 'low', 'out'].includes(it.status) ? it.status : (chosen?.kind === 'fridge' ? 'fresh' : 'stocked')) as InventoryItem['status'],
+          zone_id: chosen?.id || activeZones[0]?.id || '',
+          notes: String(it.notes || '').trim(),
+        }))
+      );
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Shelf scan failed. Make sure scan-inventory Edge Function is deployed.');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function stashOrIncrementInventory(itemsToStash: Array<{ name: string; quantity: number; unit: string; status: InventoryItem['status']; zone_id: string; notes?: string }>) {
+    if (!household) return 0;
+    let count = 0;
+
+    for (const item of itemsToStash) {
+      const cleanName = item.name.trim();
+      if (!cleanName) continue;
+      const targetZone = zones.find((z) => z.id === item.zone_id) || activeZones[0];
+      const legacyZone: 'freezer' | 'fridge' | 'cupboard' =
+        targetZone?.kind === 'freezer' ? 'freezer' : targetZone?.kind === 'fridge' ? 'fridge' : 'cupboard';
+
+      // Check if an item with the same name already exists in this zone -> increment instead of duplicating
+      const existing = inventory.find(
+        (inv) =>
+          inv.name.trim().toLowerCase() === cleanName.toLowerCase() &&
+          (inv.zone_id === targetZone?.id || (!inv.zone_id && inv.zone === legacyZone))
+      );
+
+      if (existing) {
+        const nextQty = (existing.quantity ?? 0) + (item.quantity || 1);
+        const nextStatus = existing.status === 'out' || existing.status === 'low' ? item.status : existing.status;
+        await supabase
+          .from('inventory_items')
+          .update({ quantity: nextQty, status: nextStatus })
+          .eq('id', existing.id);
+      } else {
+        const payload: Record<string, any> = {
+          household_id: household.id,
+          name: cleanName,
+          zone: legacyZone,
+          zone_id: targetZone?.id ?? null,
+          status: item.status,
+          quantity: item.quantity || 1,
+          unit: item.unit || 'item',
+          notes: item.notes?.trim() || null,
+        };
+        const { error } = await supabase.from('inventory_items').insert(payload);
+        if (error) {
+          const { notes: _n, ...basic } = payload;
+          await supabase.from('inventory_items').insert(basic);
+        }
+      }
+      count += 1;
+    }
+    return count;
+  }
+
+  async function commitScannedItems() {
+    if (!scannedItems?.length) return;
+    setBusy(`Stashing ${scannedItems.length} scanned item(s)...`);
+    try {
+      const count = await stashOrIncrementInventory(scannedItems);
+      setScannedItems(null);
+      await loadHouseholdAndData(session!.user.id);
+      setStatusMsg(`Stashed ${count} scanned item(s) into Zones.`);
+    } catch (e: any) {
+      setStatusMsg(e?.message || 'Could not save scanned items');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function suggestZoneForDocketItem(item: DocketItem): { zone: StorageZone | undefined; reason: string; status: InventoryItem['status'] } {
+    const q = item.name.trim().toLowerCase();
+
+    // 1. Check existing inventory for exact or close name match
+    const invMatch = inventory.find(
+      (i) => i.name.trim().toLowerCase() === q || (q.length >= 4 && (i.name.toLowerCase().includes(q) || q.includes(i.name.toLowerCase())))
+    );
+    if (invMatch) {
+      const matchedZone = activeZones.find((z) => z.id === invMatch.zone_id || z.kind === invMatch.zone);
+      if (matchedZone) {
+        return {
+          zone: matchedZone,
+          reason: `Matches existing in ${matchedZone.name}`,
+          status: matchedZone.kind === 'fridge' ? 'fresh' : 'stocked',
+        };
+      }
+    }
+
+    // 2. Map UK supermarket aisle -> storage zone kind
+    const aisle = (item.aisle || '').toLowerCase();
+    let preferredKinds: ZoneKind[] = ['cupboard', 'pantry', 'other'];
+    if (aisle.includes('produce') || aisle.includes('dairy') || aisle.includes('meat') || aisle.includes('fish')) {
+      preferredKinds = ['fridge'];
+    } else if (aisle.includes('frozen')) {
+      preferredKinds = ['freezer'];
+    } else if (aisle.includes('pantry') || aisle.includes('spice') || aisle.includes('bakery')) {
+      preferredKinds = ['cupboard', 'pantry'];
+    }
+
+    for (const kind of preferredKinds) {
+      const found = activeZones.find((z) => z.kind === kind);
+      if (found) {
+        return {
+          zone: found,
+          reason: `Suggested from ${item.aisle || 'aisle'}`,
+          status: found.kind === 'fridge' ? 'fresh' : 'stocked',
+        };
+      }
+    }
+
+    const fallback = activeZones[0];
+    return {
+      zone: fallback,
+      reason: 'Default zone',
+      status: fallback?.kind === 'fridge' ? 'fresh' : 'stocked',
+    };
+  }
+
+  function openPutAwayModal() {
+    const ticked = scopedDocket.filter((d) => d.checked);
+    if (!ticked.length) return;
+    setPutAwayItems(
+      ticked.map((d) => {
+        const suggestion = suggestZoneForDocketItem(d);
+        return {
+          docket_id: d.id,
+          name: d.name,
+          quantity: d.qty && d.qty > 0 ? d.qty : 1,
+          unit: d.unit && COMMON_UNITS.includes(d.unit) ? d.unit : 'item',
+          zone_id: suggestion.zone?.id || activeZones[0]?.id || '',
+          status: suggestion.status,
+          reason: suggestion.reason,
+          include: true,
+        };
+      })
+    );
+  }
+
+  async function commitPutAway() {
+    if (!putAwayItems?.length) return;
+    const chosen = putAwayItems.filter((i) => i.include);
+    setBusy(`Putting away ${chosen.length} item(s)...`);
+    try {
+      const count = await stashOrIncrementInventory(chosen);
+      const docketIdsToClear = putAwayItems.map((i) => i.docket_id);
+      if (docketIdsToClear.length) {
+        await supabase.from('docket_items').delete().in('id', docketIdsToClear);
+      }
+      setPutAwayItems(null);
+      await loadHouseholdAndData(session!.user.id);
+      setStatusMsg(`Put away ${count} item(s) into Zones & cleared from Docket.`);
+    } catch (e: any) {
+      setStatusMsg(e?.message || 'Put away failed');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function updateInventoryItem(
+    item: InventoryItem,
+    patch: Partial<Pick<InventoryItem, 'name' | 'quantity' | 'unit' | 'status' | 'expiry_date' | 'notes'>>
+  ) {
+    await supabase.from('inventory_items').update(patch).eq('id', item.id);
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
   }
 
   async function updateInventoryQty(item: InventoryItem, delta: number) {
@@ -627,11 +1328,6 @@ export function App() {
       .from('inventory_items')
       .update({ quantity: next, status: next === 0 ? 'out' : item.status === 'out' ? 'stocked' : item.status })
       .eq('id', item.id);
-    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
-  }
-
-  async function updateInventoryStatus(item: InventoryItem, status: InventoryItem['status']) {
-    await supabase.from('inventory_items').update({ status }).eq('id', item.id);
     if (session?.user?.id) await loadHouseholdAndData(session.user.id);
   }
 
@@ -652,7 +1348,7 @@ export function App() {
     if (!household) return;
     await supabase.from('docket_items').insert({
       household_id: household.id,
-      week_start: todayISO,
+      week_start: shopFrom,
       name: item.name,
       qty: 1,
       unit: item.unit || 'item',
@@ -662,44 +1358,10 @@ export function App() {
       source: 'inventory',
     });
     if (session?.user?.id) await loadHouseholdAndData(session.user.id);
-    setStatusMsg(`Added "${item.name}" to Docket.`);
+    setStatusMsg(`Added "${item.name}" to current shop Docket.`);
   }
 
-  async function addDocketItem(e: React.FormEvent) {
-    e.preventDefault();
-    if (!household || !docketName.trim()) return;
-    await supabase.from('docket_items').insert({
-      household_id: household.id,
-      week_start: todayISO,
-      name: docketName.trim(),
-      qty: 1,
-      unit: 'item',
-      aisle: docketAisle,
-      is_pantry: false,
-      checked: false,
-      source: 'manual',
-    });
-    setDocketName('');
-    await loadHouseholdAndData(session!.user.id);
-  }
-
-  async function toggleDocket(item: DocketItem) {
-    await supabase.from('docket_items').update({ checked: !item.checked }).eq('id', item.id);
-    await loadHouseholdAndData(session!.user.id);
-  }
-
-  async function deleteDocketItem(id: string) {
-    await supabase.from('docket_items').delete().eq('id', id);
-    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
-  }
-
-  async function clearCheckedDocket() {
-    if (!household) return;
-    await supabase.from('docket_items').delete().eq('household_id', household.id).eq('checked', true);
-    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
-    setStatusMsg('Cleared ticked items.');
-  }
-
+  // ---- SERVICE MODE ----
   async function logCookSession(e: React.FormEvent) {
     e.preventDefault();
     if (!household || !selectedRecipeId) return;
@@ -745,9 +1407,18 @@ export function App() {
     return buildServeTimeSchedule(activeRecipe.steps, serveTime);
   }, [activeRecipe, serveTime]);
 
+  const scopedDocket = useMemo(() => {
+    if (showAllDocket) return docket;
+    return docket.filter(
+      (d) =>
+        d.week_start === shopFrom ||
+        ((d.source === 'manual' || d.source === 'inventory') && !d.checked)
+    );
+  }, [docket, shopFrom, showAllDocket]);
+
   const visibleDocket = useMemo(
-    () => docket.filter((d) => (hidePantry ? !d.is_pantry : true)),
-    [docket, hidePantry]
+    () => scopedDocket.filter((d) => (hidePantry ? !d.is_pantry : true)),
+    [scopedDocket, hidePantry]
   );
 
   const docketByAisle = useMemo(() => {
@@ -759,6 +1430,20 @@ export function App() {
     }
     return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
   }, [visibleDocket]);
+
+  function findInStockZone(itemName: string): string | null {
+    const q = itemName.trim().toLowerCase();
+    if (q.length < 3) return null;
+    const hit = inventory.find(
+      (i) =>
+        (i.status === 'stocked' || i.status === 'fresh') &&
+        (i.quantity ?? 1) > 0 &&
+        (i.name.toLowerCase().includes(q) || q.includes(i.name.toLowerCase()))
+    );
+    if (!hit) return null;
+    const z = activeZones.find((zn) => zn.id === hit.zone_id || zn.kind === hit.zone);
+    return z?.name || hit.zone || 'In stock';
+  }
 
   if (!authReady) return <div className="mono" style={{ padding: 24 }}>LOADING...</div>;
   if (!session) return <AuthGate />;
@@ -790,6 +1475,10 @@ export function App() {
 
   const currentWeekMonday = getMondayOfWeek(todayISO);
   const uncheckedCount = visibleDocket.filter((i) => !i.checked).length;
+  const hiddenOldCount = docket.length - scopedDocket.length;
+  const weekMealsCount = plan.filter((p) => upcomingDates.includes(p.plan_date)).length;
+  const weekPreps = prepTasks.filter((t) => upcomingDates.includes(t.prep_date));
+  const weekPrepsDone = weekPreps.filter((t) => t.completed).length;
   const tilts = ['-0.6deg', '0.5deg', '-0.3deg', '0.7deg'];
 
   return (
@@ -831,7 +1520,7 @@ export function App() {
         {(['archive', 'plan', 'docket', 'inventory', 'service'] as Tab[]).map((t) => (
           <button key={t} className={`nb-btn ${tab === t ? 'primary' : ''}`} onClick={() => setTab(t)}>
             {t === 'archive' && `Archive (${recipes.length})`}
-            {t === 'plan' && `Plan (${plan.length})`}
+            {t === 'plan' && `Plan (${weekMealsCount})`}
             {t === 'docket' && `Docket (${uncheckedCount})`}
             {t === 'inventory' && `Zones (${inventory.length})`}
             {t === 'service' && 'Service Mode'}
@@ -934,7 +1623,7 @@ export function App() {
         </section>
       )}
 
-      {/* PLAN */}
+      {/* PLAN + PREP TASKS */}
       {tab === 'plan' && (
         <section style={{ display: 'grid', gap: 12 }}>
           <div className="nb-card" style={{ padding: 12, display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }}>
@@ -946,7 +1635,7 @@ export function App() {
                 </span>
               </div>
               <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>
-                {plan.filter((p) => upcomingDates.includes(p.plan_date)).length} meal(s) planned
+                {weekMealsCount} meal(s) · {weekPreps.length} prep task(s){weekPreps.length > 0 ? ` (${weekPrepsDone} done)` : ''}
               </div>
             </div>
 
@@ -959,14 +1648,104 @@ export function App() {
               <input
                 type="date"
                 className="nb-input"
-                style={{ width: 140, padding: '5px 8px', fontSize: 12 }}
+                style={{ width: 138, padding: '5px 8px', fontSize: 12 }}
                 value={weekStartISO}
                 onChange={(e) => {
                   if (e.target.value) setWeekStartISO(getMondayOfWeek(e.target.value));
                 }}
               />
+              <button type="button" className={`nb-btn ${showStreamManager ? 'primary' : ''}`} onClick={() => setShowStreamManager((v) => !v)}>
+                {showStreamManager ? 'Done Streams' : '⚙ Streams'}
+              </button>
+              <button
+                type="button"
+                className="nb-btn tape"
+                onClick={() => {
+                  setShopFrom(upcomingDates[0]);
+                  setShopTo(upcomingDates[6]);
+                  setTab('docket');
+                }}
+              >
+                Shop W{weekInfo.week} →
+              </button>
             </div>
           </div>
+
+          {showStreamManager && (
+            <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h3 style={{ margin: 0, fontSize: 14 }}>Editable Meal Streams</h3>
+                <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>SET NAME &amp; DEFAULT PORTIONS</span>
+              </div>
+
+              {streamsTableMissing ? (
+                <div style={{ fontSize: 12, color: 'var(--danger)', background: 'var(--danger-bg)', padding: 10 }}>
+                  Run <code>supabase/migrations/20270101_v4_streams_prep_storage.sql</code> in Supabase SQL Editor to enable custom editable streams.
+                </div>
+              ) : (
+                <>
+                  <form onSubmit={addStream} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      className="nb-input"
+                      style={{ flex: 1, minWidth: 160 }}
+                      value={newStreamName}
+                      onChange={(e) => setNewStreamName(e.target.value)}
+                      placeholder="New stream (e.g. Shared, Date Night, Kids, Batch)"
+                    />
+                    <label className="mono" style={{ fontSize: 10, display: 'flex', alignItems: 'center', gap: 4 }}>
+                      PORTIONS
+                      <input
+                        className="nb-input mono"
+                        type="number"
+                        min={1}
+                        max={20}
+                        style={{ width: 58 }}
+                        value={newStreamPortions}
+                        onChange={(e) => setNewStreamPortions(e.target.value)}
+                      />
+                    </label>
+                    <button className="nb-btn primary" type="submit">+ Add Stream</button>
+                  </form>
+
+                  <div style={{ display: 'grid', gap: 6 }}>
+                    {streams.map((s, idx) => (
+                      <div key={s.id} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <input
+                          className="nb-input"
+                          style={{ flex: 1, minWidth: 130 }}
+                          defaultValue={s.name}
+                          onBlur={(e) => {
+                            const val = e.target.value.trim();
+                            if (val && val !== s.name) updateStream(s, { name: val });
+                          }}
+                        />
+                        <label className="mono" style={{ fontSize: 10, display: 'flex', alignItems: 'center', gap: 4 }}>
+                          p:
+                          <input
+                            className="nb-input mono"
+                            type="number"
+                            min={1}
+                            max={20}
+                            style={{ width: 52 }}
+                            defaultValue={s.default_portions}
+                            onBlur={(e) => {
+                              const n = Math.max(1, Number(e.target.value) || 2);
+                              if (n !== s.default_portions) updateStream(s, { default_portions: n });
+                            }}
+                          />
+                        </label>
+                        <button type="button" className="nb-btn" disabled={idx === 0 || s.archived} onClick={() => shiftStreamOrder(s, -1)}>↑</button>
+                        <button type="button" className="nb-btn" disabled={idx === streams.filter((x) => !x.archived).length - 1 || s.archived} onClick={() => shiftStreamOrder(s, 1)}>↓</button>
+                        <button type="button" className="nb-btn" onClick={() => updateStream(s, { archived: !s.archived })}>
+                          {s.archived ? 'Restore' : 'Archive'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
 
           {calEvents.length > 0 && (
             <div className="nb-card" style={{ padding: 10 }}>
@@ -991,18 +1770,24 @@ export function App() {
             </div>
           )}
 
-          <div style={{ display: 'grid', gap: 8 }}>
+          <div style={{ display: 'grid', gap: 10 }}>
             {upcomingDates.map((isoDate) => {
               const dayEntries = plan.filter((p) => p.plan_date === isoDate);
+              const dayPreps = prepTasks.filter((t) => t.prep_date === isoDate);
               const dayEvents = calEvents.filter((ev) => ev.date === isoDate);
-              const streamChoice = offMenuStreams[isoDate] || 'shared';
+              const chosenStreamId = dayStreamChoice[isoDate] || activeStreams[0]?.id || 'shared';
 
               return (
-                <div key={isoDate} className="nb-card" style={{ padding: 12, display: 'grid', gap: 8 }}>
+                <div key={isoDate} className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <strong style={{ fontSize: 14 }}>{formatDayLabel(isoDate)}</strong>
                       {isoDate === todayISO && <span className="tape-tag">TODAY</span>}
+                      {dayPreps.length > 0 && (
+                        <span className="tape-tag amber">
+                          PREP {dayPreps.filter((t) => t.completed).length}/{dayPreps.length}
+                        </span>
+                      )}
                     </div>
                     {dayEvents.some((e) => e.impacts_dinner) && (
                       <span className="mono" style={{ fontSize: 10, padding: '2px 6px', background: 'var(--danger)', color: '#fff' }}>
@@ -1011,53 +1796,176 @@ export function App() {
                     )}
                   </div>
 
-                  {dayEntries.length === 0 ? (
-                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>Open</div>
-                  ) : (
-                    <div style={{ display: 'grid', gap: 6 }}>
-                      {dayEntries.map((p) => {
+                  {/* MEALS SECTION */}
+                  <div style={{ display: 'grid', gap: 6 }}>
+                    {dayEntries.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--muted)' }}>No meals planned</div>
+                    ) : (
+                      dayEntries.map((p) => {
                         const rec = recipes.find((r) => r.id === p.recipe_id);
                         return (
-                          <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, borderBottom: '1px solid var(--rule)', paddingBottom: 5, fontSize: 13 }}>
+                          <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, borderBottom: '1px solid var(--rule)', paddingBottom: 6, fontSize: 13 }}>
                             <div
-                              style={{ cursor: rec ? 'pointer' : 'default' }}
+                              style={{ cursor: rec ? 'pointer' : 'default', flex: 1, minWidth: 160 }}
                               onClick={() => rec && openRecipe(rec)}
                             >
-                              <span className="tape-tag">{String(p.stream_id)}</span>{' '}
+                              <span className="tape-tag">{resolveStreamLabel(p.stream_id)}</span>{' '}
                               <strong>{rec?.title || p.off_menu_title || 'Meal'}</strong>
-                              {p.is_leftover_chain && <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}> · LEFTOVER</span>}
+                              {p.is_leftover_chain && <span className="tape-tag amber" style={{ marginLeft: 6 }}>LEFTOVER</span>}
                             </div>
-                            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                              <span className="mono" style={{ fontSize: 11 }}>{p.portions}p</span>
-                              <button type="button" className="nb-btn" style={{ padding: '2px 6px', fontSize: 10 }} onClick={() => removePlanEntry(p.id)}>✕</button>
+                            <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                              <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => updatePlanEntry(p.id, { portions: Math.max(1, p.portions - 1) })}>−</button>
+                              <span className="mono" style={{ fontSize: 11, minWidth: 24, textAlign: 'center' }}>{p.portions}p</span>
+                              <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => updatePlanEntry(p.id, { portions: p.portions + 1 })}>+</button>
+                              <button
+                                type="button"
+                                className={`nb-btn ${p.is_leftover_chain ? 'primary' : ''}`}
+                                style={{ padding: '2px 6px', fontSize: 10 }}
+                                title="Leftovers skip shopping list ingredients"
+                                onClick={() => updatePlanEntry(p.id, { is_leftover_chain: !p.is_leftover_chain })}
+                              >
+                                Leftover
+                              </button>
+                              <button type="button" className="nb-btn danger" style={{ padding: '2px 6px', fontSize: 10 }} onClick={() => removePlanEntry(p.id)}>✕</button>
                             </div>
                           </div>
                         );
-                      })}
-                    </div>
-                  )}
+                      })
+                    )}
 
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <input
-                      className="nb-input"
-                      style={{ flex: 1, minWidth: 150, padding: '5px 8px', fontSize: 12 }}
-                      value={offMenuInputs[isoDate] || ''}
-                      onChange={(e) => setOffMenuInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
-                      placeholder="Off-menu (e.g. Pub, Leftovers)"
-                    />
-                    <select
-                      className="nb-input"
-                      style={{ width: 96, padding: '5px 6px', fontSize: 12 }}
-                      value={streamChoice}
-                      onChange={(e) => setOffMenuStreams((prev) => ({ ...prev, [isoDate]: e.target.value as PlanStream }))}
-                    >
-                      <option value="shared">Shared</option>
-                      <option value="us">Us</option>
-                      <option value="kids">Kids</option>
-                    </select>
-                    <button type="button" className="nb-btn" style={{ padding: '5px 10px' }} onClick={() => addOffMenuEntry(isoDate)}>
-                      + Add
-                    </button>
+                    {/* Quick-add Meal */}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <select
+                        className="nb-input"
+                        style={{ flex: '1 1 145px', padding: '5px 6px', fontSize: 12 }}
+                        value={dayRecipeChoice[isoDate] || ''}
+                        onChange={(e) => {
+                          setDayRecipeChoice((prev) => ({ ...prev, [isoDate]: e.target.value }));
+                          if (e.target.value) setOffMenuInputs((prev) => ({ ...prev, [isoDate]: '' }));
+                        }}
+                      >
+                        <option value="">Pick a recipe...</option>
+                        {recipes.map((r) => (
+                          <option key={r.id} value={r.id}>{r.title}</option>
+                        ))}
+                      </select>
+                      <input
+                        className="nb-input"
+                        style={{ flex: '1 1 135px', padding: '5px 8px', fontSize: 12 }}
+                        value={offMenuInputs[isoDate] || ''}
+                        onChange={(e) => {
+                          setOffMenuInputs((prev) => ({ ...prev, [isoDate]: e.target.value }));
+                          if (e.target.value) setDayRecipeChoice((prev) => ({ ...prev, [isoDate]: '' }));
+                        }}
+                        placeholder="...or off-menu"
+                      />
+                      <select
+                        className="nb-input"
+                        style={{ width: 112, padding: '5px 6px', fontSize: 12 }}
+                        value={chosenStreamId}
+                        onChange={(e) => setDayStreamChoice((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                      >
+                        {activeStreams.map((s) => (
+                          <option key={s.id} value={s.id}>{s.name} ({s.default_portions}p)</option>
+                        ))}
+                      </select>
+                      <button type="button" className="nb-btn primary" style={{ padding: '5px 10px' }} onClick={() => addDayPlanEntry(isoDate)}>
+                        + Meal
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* PREP TASKS SECTION */}
+                  <div className="prep-strip">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong className="stamped" style={{ fontSize: 10, color: 'var(--amber-ink)' }}>PREP TASKS</strong>
+                      {prepTableMissing && (
+                        <span className="mono" style={{ fontSize: 10, color: 'var(--danger)' }}>Run v4 SQL migration</span>
+                      )}
+                    </div>
+
+                    {dayPreps.length > 0 && (
+                      <div style={{ display: 'grid', gap: 5 }}>
+                        {dayPreps.map((task) => {
+                          const linkedRec = task.recipe_id ? recipes.find((r) => r.id === task.recipe_id) : null;
+                          return (
+                            <div key={task.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flex: 1 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={task.completed}
+                                  onChange={() => togglePrepTask(task)}
+                                  style={{ width: 16, height: 16 }}
+                                />
+                                <span className={task.completed ? 'checked-strike' : ''}>
+                                  {task.target_time && <strong className="mono" style={{ fontSize: 11, marginRight: 6 }}>{task.target_time}</strong>}
+                                  {task.title}
+                                </span>
+                              </label>
+                              <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                {linkedRec && (
+                                  <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => openRecipe(linkedRec)}>
+                                    Spec
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="nb-btn"
+                                  style={{ padding: '1px 6px', fontSize: 10 }}
+                                  title="Push to tomorrow"
+                                  onClick={() => movePrepTaskDate(task, 1)}
+                                >
+                                  +1d
+                                </button>
+                                <button type="button" className="nb-btn danger" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => deletePrepTask(task.id)}>
+                                  ✕
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Quick-add Prep Task */}
+                    {!prepTableMissing && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <input
+                          className="nb-input"
+                          style={{ flex: '2 1 160px', padding: '4px 6px', fontSize: 12 }}
+                          value={prepTitleInputs[isoDate] || ''}
+                          onChange={(e) => setPrepTitleInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              addPrepTask(isoDate);
+                            }
+                          }}
+                          placeholder="Add prep (e.g. Breakfast egg bites, Yogurt, Defrost ragù)"
+                        />
+                        <input
+                          className="nb-input mono"
+                          style={{ width: 78, padding: '4px 6px', fontSize: 11 }}
+                          value={prepTimeInputs[isoDate] || ''}
+                          onChange={(e) => setPrepTimeInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                          placeholder="AM / 10:00"
+                        />
+                        <select
+                          className="nb-input"
+                          style={{ flex: '1 1 115px', padding: '4px 6px', fontSize: 11 }}
+                          value={prepRecipeInputs[isoDate] || ''}
+                          onChange={(e) => setPrepRecipeInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                        >
+                          <option value="">Link recipe (opt)</option>
+                          {recipes.map((r) => (
+                            <option key={r.id} value={r.id}>{r.title}</option>
+                          ))}
+                        </select>
+                        <button type="button" className="nb-btn" style={{ padding: '4px 9px', fontSize: 10 }} onClick={() => addPrepTask(isoDate)}>
+                          + Prep
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -1066,11 +1974,69 @@ export function App() {
         </section>
       )}
 
-      {/* DOCKET */}
+      {/* DOCKET / SHOPPING LIST */}
       {tab === 'docket' && (
         <section style={{ display: 'grid', gap: 12 }}>
+          <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <strong className="stamped" style={{ fontSize: 11, color: 'var(--tape)' }}>SHOP WINDOW</strong>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>
+                  {mealsInShopWindow.length} recipe meal(s) planned · excludes leftovers
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="nb-btn" onClick={() => { setShopFrom(upcomingDates[0]); setShopTo(upcomingDates[6]); }}>
+                  W{weekInfo.week} (Mon–Sun)
+                </button>
+                <button type="button" className="nb-btn" onClick={() => { setShopFrom(todayISO); setShopTo(addDaysISO(todayISO, 2)); }}>
+                  Next 3d
+                </button>
+                <button type="button" className="nb-btn" onClick={() => { setShopFrom(todayISO); setShopTo(addDaysISO(todayISO, 6)); }}>
+                  Next 7d
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'end' }}>
+              <label className="mono" style={{ fontSize: 10, fontWeight: 700, display: 'grid', gap: 2 }}>
+                FROM
+                <input
+                  type="date"
+                  className="nb-input mono"
+                  style={{ width: 140, padding: '5px 6px', fontSize: 12 }}
+                  value={shopFrom}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (!next) return;
+                    setShopFrom(next);
+                    if (next > shopTo) setShopTo(next);
+                  }}
+                />
+              </label>
+              <label className="mono" style={{ fontSize: 10, fontWeight: 700, display: 'grid', gap: 2 }}>
+                TO
+                <input
+                  type="date"
+                  className="nb-input mono"
+                  style={{ width: 140, padding: '5px 6px', fontSize: 12 }}
+                  value={shopTo}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (!next) return;
+                    setShopTo(next);
+                    if (next < shopFrom) setShopFrom(next);
+                  }}
+                />
+              </label>
+              <button type="button" className="nb-btn tape" style={{ marginLeft: 'auto' }} disabled={Boolean(busy)} onClick={syncDocketFromPlan}>
+                ↻ Sync from Plan ({mealsInShopWindow.length})
+              </button>
+            </div>
+          </div>
+
           <form className="nb-card" style={{ padding: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={addDocketItem}>
-            <input className="nb-input" style={{ flex: 1, minWidth: 160 }} value={docketName} onChange={(e) => setDocketName(e.target.value)} placeholder="Add item..." />
+            <input className="nb-input" style={{ flex: 1, minWidth: 160 }} value={docketName} onChange={(e) => setDocketName(e.target.value)} placeholder="Add extra item to this shop..." />
             <select className="nb-input" style={{ width: 135 }} value={docketAisle} onChange={(e) => setDocketAisle(e.target.value)}>
               <option>Produce</option>
               <option>Meat &amp; Fish</option>
@@ -1084,25 +2050,42 @@ export function App() {
             <button className="nb-btn primary" type="submit">+ Add</button>
           </form>
 
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
             <button type="button" className="nb-btn" onClick={() => setHidePantry((v) => !v)}>
               {hidePantry ? 'Show Pantry' : 'Hide Pantry'}
             </button>
-            {docket.some((d) => d.checked) && (
-              <button type="button" className="nb-btn danger" onClick={clearCheckedDocket}>
-                Clear Ticked
+            {hiddenOldCount > 0 && (
+              <button type="button" className="nb-btn" onClick={() => setShowAllDocket((v) => !v)}>
+                {showAllDocket ? 'Only This Shop' : `Show Older (${hiddenOldCount})`}
+              </button>
+            )}
+            {scopedDocket.some((d) => d.checked) && (
+              <>
+                <button type="button" className="nb-btn tape" onClick={openPutAwayModal}>
+                  📦 Put Away ({scopedDocket.filter((d) => d.checked).length})
+                </button>
+                <button type="button" className="nb-btn danger" onClick={clearCheckedDocket}>
+                  Clear Ticked
+                </button>
+              </>
+            )}
+            {scopedDocket.length > 0 && (
+              <button type="button" className="nb-btn danger" style={{ marginLeft: 'auto' }} onClick={resetCurrentShopDocket}>
+                Reset Shop
               </button>
             )}
           </div>
 
           <div className="docket">
             <div style={{ textAlign: 'center', borderBottom: '1.5px dashed var(--ink)', paddingBottom: 8, marginBottom: 12 }}>
-              <strong className="stamped" style={{ fontSize: 13 }}>KITCHEN DOCKET // W{weekInfo.week}</strong>
+              <strong className="stamped" style={{ fontSize: 13 }}>
+                SHOPPING DOCKET // {formatDayLabel(shopFrom)} – {formatDayLabel(shopTo)}
+              </strong>
             </div>
 
             {docketByAisle.length === 0 ? (
-              <div className="mono" style={{ textAlign: 'center', padding: 16, fontSize: 11, color: 'var(--muted)' }}>
-                DOCKET CLEAR
+              <div className="mono" style={{ textAlign: 'center', padding: 18, fontSize: 11, color: 'var(--muted)' }}>
+                NO ITEMS FOR THIS SHOP WINDOW · TAP "SYNC FROM PLAN" ABOVE
               </div>
             ) : (
               <div style={{ display: 'grid', gap: 14 }}>
@@ -1111,29 +2094,40 @@ export function App() {
                     <div className="stamped" style={{ fontSize: 10, fontWeight: 700, color: 'var(--tape)', borderBottom: '1px solid var(--ink)', paddingBottom: 3, marginBottom: 6 }}>
                       {aisle} ({items.filter((i) => !i.checked).length})
                     </div>
-                    {items.map((item) => (
-                      <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '7px 0', borderBottom: '1px dotted #c6c0b3', fontSize: 13, gap: 8 }}>
-                        <label style={{ display: 'flex', gap: 10, alignItems: 'center', cursor: 'pointer', flex: 1 }}>
-                          <input type="checkbox" checked={item.checked} onChange={() => toggleDocket(item)} style={{ width: 17, height: 17 }} />
-                          <span className={item.checked ? 'checked-strike' : ''}>
-                            {item.qty ? <span className="mono" style={{ fontSize: 12 }}>{formatQty(item.qty)}{item.unit || ''} </span> : null}
-                            {item.name}
-                          </span>
-                        </label>
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                          <a
-                            className="mono"
-                            href={`https://www.tesco.com/groceries/en-GB/search?query=${encodeURIComponent(item.name)}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ fontSize: 10, color: 'var(--ink)' }}
-                          >
-                            TESCO
-                          </a>
-                          <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => deleteDocketItem(item.id)}>✕</button>
+                    {items.map((item) => {
+                      const inStockZone = !item.checked ? findInStockZone(item.name) : null;
+                      return (
+                        <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '7px 0', borderBottom: '1px dotted #c6c0b3', fontSize: 13, gap: 8 }}>
+                          <label style={{ display: 'flex', gap: 10, alignItems: 'center', cursor: 'pointer', flex: 1 }}>
+                            <input type="checkbox" checked={item.checked} onChange={() => toggleDocket(item)} style={{ width: 17, height: 17 }} />
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                              <span className={item.checked ? 'checked-strike' : ''}>
+                                {item.qty ? <span className="mono" style={{ fontSize: 12, fontWeight: 700 }}>{formatQty(item.qty)}{item.unit || ''} </span> : null}
+                                {item.name}
+                              </span>
+                              {item.notes && (
+                                <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>({item.notes})</span>
+                              )}
+                              {inStockZone && (
+                                <span className="tape-tag amber">IN {inStockZone}</span>
+                              )}
+                            </div>
+                          </label>
+                          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                            <a
+                              className="mono"
+                              href={`https://www.tesco.com/groceries/en-GB/search?query=${encodeURIComponent(item.name)}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              style={{ fontSize: 10, color: 'var(--ink)' }}
+                            >
+                              TESCO
+                            </a>
+                            <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => deleteDocketItem(item.id)}>✕</button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 ))}
               </div>
@@ -1142,43 +2136,131 @@ export function App() {
         </section>
       )}
 
-      {/* ZONES / INVENTORY */}
+      {/* ZONES / STORAGE INVENTORY (POLISHED FOR CATALOGING) */}
       {tab === 'inventory' && (() => {
         const query = invSearch.trim().toLowerCase();
         const getZoneIdForItem = (i: InventoryItem) =>
           i.zone_id || activeZones.find((z) => z.kind === i.zone)?.id || '';
 
+        const isExpiringSoon = (i: InventoryItem) => {
+          if (!i.expiry_date) return false;
+          return daysBetweenISO(todayISO, i.expiry_date) <= 3;
+        };
+
         const filteredInventory = inventory.filter((i) => {
-          const matchesSearch = !query || i.name.toLowerCase().includes(query);
+          const matchesSearch =
+            !query ||
+            i.name.toLowerCase().includes(query) ||
+            (i.notes || '').toLowerCase().includes(query);
           const matchesZone = selectedZoneFilter === 'all' || getZoneIdForItem(i) === selectedZoneFilter;
-          return matchesSearch && matchesZone;
+          const matchesStatus =
+            invStatusFilter === 'all' ||
+            (invStatusFilter === 'attention' && (i.status === 'use_soon' || i.status === 'low' || isExpiringSoon(i))) ||
+            (invStatusFilter === 'out' && (i.status === 'out' || (i.quantity ?? 0) === 0));
+          return matchesSearch && matchesZone && matchesStatus;
         });
 
-        const attentionItems = inventory.filter((i) => i.status === 'use_soon' || i.status === 'low');
+        const attentionItems = inventory.filter((i) => i.status === 'use_soon' || i.status === 'low' || isExpiringSoon(i));
         const zonesToShow = selectedZoneFilter === 'all' ? activeZones : activeZones.filter((z) => z.id === selectedZoneFilter);
 
         return (
           <section style={{ display: 'grid', gap: 12 }}>
-            <form className="nb-card" style={{ padding: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={addInventoryItem}>
-              <input className="nb-input" style={{ flex: 1, minWidth: 160 }} value={invName} onChange={(e) => setInvName(e.target.value)} placeholder="Item (e.g. Miso Ragù, Coriander)" />
-              <select className="nb-input" style={{ width: 150 }} value={invZoneId} onChange={(e) => setInvZoneId(e.target.value)}>
-                {activeZones.map((z) => (
-                  <option key={z.id} value={z.id}>{z.name}</option>
-                ))}
-              </select>
-              <select className="nb-input" style={{ width: 115 }} value={invStatus} onChange={(e) => setInvStatus(e.target.value as any)}>
-                <option value="fresh">fresh</option>
-                <option value="use_soon">use_soon</option>
-                <option value="stocked">stocked</option>
-                <option value="low">low</option>
-                <option value="out">out</option>
-              </select>
-              <input className="nb-input mono" style={{ width: 62 }} value={invQty} onChange={(e) => setInvQty(e.target.value)} />
-              <button className="nb-btn tape" type="submit">+ Stash</button>
-              <button type="button" className="nb-btn" onClick={() => setShowZoneManager((v) => !v)}>
-                {showZoneManager ? 'Done' : 'Zones'}
-              </button>
+            {/* Single-item add form with unit, expiry & notes */}
+            <form className="nb-card" style={{ padding: 12, display: 'grid', gap: 8 }} onSubmit={addInventoryItem}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  className="nb-input"
+                  style={{ flex: '2 1 170px' }}
+                  value={invName}
+                  onChange={(e) => setInvName(e.target.value)}
+                  placeholder="Item (e.g. Chopped Tomatoes, Miso Ragù)"
+                />
+                <select className="nb-input" style={{ flex: '1 1 130px' }} value={invZoneId} onChange={(e) => setInvZoneId(e.target.value)}>
+                  {activeZones.map((z) => (
+                    <option key={z.id} value={z.id}>{z.name}</option>
+                  ))}
+                </select>
+                <input className="nb-input mono" style={{ width: 62 }} value={invQty} onChange={(e) => setInvQty(e.target.value)} placeholder="Qty" />
+                <select className="nb-input" style={{ width: 92 }} value={invUnit} onChange={(e) => setInvUnit(e.target.value)}>
+                  {COMMON_UNITS.map((u) => (
+                    <option key={u} value={u}>{u}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <select className="nb-input" style={{ width: 112 }} value={invStatus} onChange={(e) => setInvStatus(e.target.value as any)}>
+                  <option value="stocked">stocked</option>
+                  <option value="fresh">fresh</option>
+                  <option value="use_soon">use_soon</option>
+                  <option value="low">low</option>
+                  <option value="out">out</option>
+                </select>
+                <input
+                  type="date"
+                  className="nb-input mono"
+                  style={{ width: 138, fontSize: 12 }}
+                  value={invExpiry}
+                  onChange={(e) => setInvExpiry(e.target.value)}
+                  title="Optional expiry / use-by date"
+                />
+                <input
+                  className="nb-input"
+                  style={{ flex: '1 1 130px' }}
+                  value={invNotes}
+                  onChange={(e) => setInvNotes(e.target.value)}
+                  placeholder="Note (e.g. Opened, Top shelf)"
+                />
+                <button className="nb-btn tape" type="submit">+ Stash</button>
+                <label
+                  className="nb-btn primary"
+                  style={{ cursor: busy ? 'not-allowed' : 'pointer', opacity: busy ? 0.6 : 1 }}
+                >
+                  📷 Scan Shelf
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    style={{ display: 'none' }}
+                    disabled={Boolean(busy)}
+                    onChange={handleScanInventoryPhoto}
+                  />
+                </label>
+                <button type="button" className={`nb-btn ${showBulkCatalog ? 'primary' : ''}`} onClick={() => setShowBulkCatalog((v) => !v)}>
+                  ⚡ Bulk Add
+                </button>
+                <button type="button" className={`nb-btn ${showZoneManager ? 'primary' : ''}`} onClick={() => setShowZoneManager((v) => !v)}>
+                  ⚙ Zones
+                </button>
+              </div>
             </form>
+
+            {/* Bulk Catalog Drawer for rapid kitchen cataloging */}
+            {showBulkCatalog && (
+              <form className="nb-card" style={{ padding: 12, display: 'grid', gap: 8 }} onSubmit={handleBulkCatalog}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                  <strong className="stamped" style={{ fontSize: 11, color: 'var(--tape)' }}>
+                    BULK CATALOG → {activeZones.find((z) => z.id === invZoneId)?.name || 'Selected Zone'}
+                  </strong>
+                  <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>ONE PER LINE OR COMMA-SEPARATED</span>
+                </div>
+                <textarea
+                  className="nb-input"
+                  rows={4}
+                  value={bulkText}
+                  onChange={(e) => setBulkText(e.target.value)}
+                  placeholder={"Chopped tomatoes x4
+500g Basmati rice
+2 jars Pesto
+Chickpeas x3
+Soy sauce"}
+                />
+                <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                  <button type="button" className="nb-btn" onClick={() => setShowBulkCatalog(false)}>Cancel</button>
+                  <button type="submit" className="nb-btn tape" disabled={Boolean(busy)}>+ Add All to Zone</button>
+                </div>
+              </form>
+            )}
 
             {showZoneManager && (
               <div className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
@@ -1213,8 +2295,8 @@ export function App() {
 
             {attentionItems.length > 0 && (
               <div className="nb-card" style={{ padding: 10, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', background: 'var(--amber-bg)' }}>
-                <strong className="mono" style={{ fontSize: 10 }}>USE SOON / LOW:</strong>
-                {attentionItems.map((i) => (
+                <strong className="mono" style={{ fontSize: 10 }}>ATTENTION ({attentionItems.length}):</strong>
+                {attentionItems.slice(0, 8).map((i) => (
                   <button key={i.id} type="button" className="nb-btn" style={{ fontSize: 10, padding: '2px 7px' }} onClick={() => sendInventoryToDocket(i)}>
                     {i.name} → Docket
                   </button>
@@ -1222,16 +2304,23 @@ export function App() {
               </div>
             )}
 
+            {/* Zone & Status filter bar */}
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-              <button type="button" className={`nb-btn ${selectedZoneFilter === 'all' ? 'primary' : ''}`} onClick={() => setSelectedZoneFilter('all')}>
+              <button type="button" className={`nb-btn ${selectedZoneFilter === 'all' ? 'primary' : ''}`} onClick={() => selectZoneTab('all')}>
                 All ({inventory.length})
               </button>
               {activeZones.map((z) => (
-                <button key={z.id} type="button" className={`nb-btn ${selectedZoneFilter === z.id ? 'primary' : ''}`} onClick={() => setSelectedZoneFilter(z.id)}>
+                <button key={z.id} type="button" className={`nb-btn ${selectedZoneFilter === z.id ? 'primary' : ''}`} onClick={() => selectZoneTab(z.id)}>
                   {z.name} ({inventory.filter((i) => getZoneIdForItem(i) === z.id).length})
                 </button>
               ))}
-              <input className="nb-input" style={{ marginLeft: 'auto', minWidth: 160, flex: '1 1 160px', maxWidth: 240 }} value={invSearch} onChange={(e) => setInvSearch(e.target.value)} placeholder="Search..." />
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+              <button type="button" className={`nb-btn ${invStatusFilter === 'all' ? 'primary' : ''}`} onClick={() => setInvStatusFilter('all')}>All Status</button>
+              <button type="button" className={`nb-btn ${invStatusFilter === 'attention' ? 'primary' : ''}`} onClick={() => setInvStatusFilter('attention')}>Use Soon / Low</button>
+              <button type="button" className={`nb-btn ${invStatusFilter === 'out' ? 'primary' : ''}`} onClick={() => setInvStatusFilter('out')}>Out of Stock</button>
+              <input className="nb-input" style={{ marginLeft: 'auto', minWidth: 160, flex: '1 1 160px', maxWidth: 260 }} value={invSearch} onChange={(e) => setInvSearch(e.target.value)} placeholder="Search items or notes..." />
             </div>
 
             <div style={{ display: 'grid', gap: 10 }}>
@@ -1248,30 +2337,84 @@ export function App() {
                       <div style={{ fontSize: 12, color: 'var(--muted)' }}>Empty</div>
                     ) : (
                       <div style={{ display: 'grid', gap: 6 }}>
-                        {items.map((item) => (
-                          <div key={item.id} style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between', padding: '6px 0', borderBottom: '1px solid var(--rule)', fontSize: 13 }}>
-                            <strong style={{ minWidth: 130, flex: 1 }}>{item.name}</strong>
-                            <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
-                              <button type="button" className="nb-btn" style={{ padding: '2px 7px' }} onClick={() => updateInventoryQty(item, -1)}>−</button>
-                              <span className="mono" style={{ minWidth: 22, textAlign: 'center', fontSize: 12 }}>{item.quantity ?? 1}</span>
-                              <button type="button" className="nb-btn" style={{ padding: '2px 7px' }} onClick={() => updateInventoryQty(item, 1)}>+</button>
-                              <select className="nb-input" style={{ width: 96, padding: '2px 4px', fontSize: 11 }} value={item.status} onChange={(e) => updateInventoryStatus(item, e.target.value as InventoryItem['status'])}>
-                                <option value="fresh">fresh</option>
-                                <option value="use_soon">use_soon</option>
-                                <option value="stocked">stocked</option>
-                                <option value="low">low</option>
-                                <option value="out">out</option>
-                              </select>
-                              <select className="nb-input" style={{ width: 115, padding: '2px 4px', fontSize: 11 }} value={getZoneIdForItem(item)} onChange={(e) => moveInventoryItem(item, e.target.value)}>
-                                {activeZones.map((z) => (
-                                  <option key={z.id} value={z.id}>→ {z.name}</option>
-                                ))}
-                              </select>
-                              <button type="button" className="nb-btn" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => sendInventoryToDocket(item)}>Docket</button>
-                              <button type="button" className="nb-btn danger" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => deleteInventoryItem(item)}>✕</button>
+                        {items.map((item) => {
+                          const isEditing = editingInvId === item.id;
+                          const expDays = item.expiry_date ? daysBetweenISO(todayISO, item.expiry_date) : null;
+                          return (
+                            <div key={item.id} style={{ display: 'grid', gap: 6, padding: '7px 0', borderBottom: '1px solid var(--rule)', fontSize: 13 }}>
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+                                <div style={{ minWidth: 140, flex: 1, cursor: 'pointer' }} onClick={() => setEditingInvId(isEditing ? null : item.id)}>
+                                  <strong>{item.name}</strong>
+                                  {item.unit && <span className="mono" style={{ fontSize: 11, color: 'var(--muted)', marginLeft: 5 }}>({item.unit})</span>}
+                                  {item.notes && <span style={{ fontSize: 11, color: 'var(--muted)', marginLeft: 6 }}>· {item.notes}</span>}
+                                  {expDays !== null && (
+                                    <span className={`tape-tag ${expDays < 0 ? 'danger' : expDays <= 3 ? 'amber' : ''}`} style={{ marginLeft: 6 }}>
+                                      {expDays < 0 ? 'EXPIRED' : expDays === 0 ? 'EXP TODAY' : `EXP ${formatDayLabel(item.expiry_date!)}`}
+                                    </span>
+                                  )}
+                                </div>
+                                <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+                                  <button type="button" className="nb-btn" style={{ padding: '2px 7px' }} onClick={() => updateInventoryQty(item, -1)}>−</button>
+                                  <span className="mono" style={{ minWidth: 22, textAlign: 'center', fontSize: 12 }}>{item.quantity ?? 1}</span>
+                                  <button type="button" className="nb-btn" style={{ padding: '2px 7px' }} onClick={() => updateInventoryQty(item, 1)}>+</button>
+                                  <select className="nb-input" style={{ width: 92, padding: '2px 4px', fontSize: 11 }} value={item.status} onChange={(e) => updateInventoryItem(item, { status: e.target.value as InventoryItem['status'] })}>
+                                    <option value="stocked">stocked</option>
+                                    <option value="fresh">fresh</option>
+                                    <option value="use_soon">use_soon</option>
+                                    <option value="low">low</option>
+                                    <option value="out">out</option>
+                                  </select>
+                                  <select className="nb-input" style={{ width: 112, padding: '2px 4px', fontSize: 11 }} value={getZoneIdForItem(item)} onChange={(e) => moveInventoryItem(item, e.target.value)}>
+                                    {activeZones.map((z) => (
+                                      <option key={z.id} value={z.id}>→ {z.name}</option>
+                                    ))}
+                                  </select>
+                                  <button type="button" className="nb-btn" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => setEditingInvId(isEditing ? null : item.id)}>
+                                    {isEditing ? 'Done' : 'Edit'}
+                                  </button>
+                                  <button type="button" className="nb-btn" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => sendInventoryToDocket(item)}>Docket</button>
+                                  <button type="button" className="nb-btn danger" style={{ padding: '2px 7px', fontSize: 10 }} onClick={() => deleteInventoryItem(item)}>✕</button>
+                                </div>
+                              </div>
+
+                              {isEditing && (
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', padding: '6px 8px', background: '#F7F4ED' }}>
+                                  <input
+                                    className="nb-input"
+                                    style={{ flex: '2 1 140px', fontSize: 12 }}
+                                    defaultValue={item.name}
+                                    onBlur={(e) => e.target.value.trim() && updateInventoryItem(item, { name: e.target.value.trim() })}
+                                    placeholder="Name"
+                                  />
+                                  <select
+                                    className="nb-input"
+                                    style={{ width: 90, fontSize: 12 }}
+                                    defaultValue={item.unit || 'item'}
+                                    onChange={(e) => updateInventoryItem(item, { unit: e.target.value })}
+                                  >
+                                    {COMMON_UNITS.map((u) => (
+                                      <option key={u} value={u}>{u}</option>
+                                    ))}
+                                  </select>
+                                  <input
+                                    type="date"
+                                    className="nb-input mono"
+                                    style={{ width: 136, fontSize: 12 }}
+                                    defaultValue={item.expiry_date || ''}
+                                    onChange={(e) => updateInventoryItem(item, { expiry_date: e.target.value || null })}
+                                  />
+                                  <input
+                                    className="nb-input"
+                                    style={{ flex: '1 1 130px', fontSize: 12 }}
+                                    defaultValue={item.notes || ''}
+                                    onBlur={(e) => updateInventoryItem(item, { notes: e.target.value.trim() || null })}
+                                    placeholder="Notes (opened, shelf...)"
+                                  />
+                                </div>
+                              )}
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -1422,7 +2565,6 @@ export function App() {
                 <p style={{ margin: 0, fontSize: 13 }}>{viewingRecipe.description}</p>
               )}
 
-              {/* Portion Scaler */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 10px', background: '#F7F4ED', border: '1px solid var(--rule)' }}>
                 <span className="mono" style={{ fontSize: 11, fontWeight: 700 }}>PORTIONS:</span>
                 <button className="nb-btn" style={{ padding: '2px 8px' }} onClick={() => setViewPortions((p) => Math.max(1, p - 1))}>−</button>
@@ -1456,7 +2598,6 @@ export function App() {
                 </ol>
               </div>
 
-              {/* Add to Plan with Day Picker */}
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 10, borderTop: '1px solid var(--rule)', alignItems: 'center' }}>
                 <input
                   type="date"
@@ -1465,8 +2606,15 @@ export function App() {
                   value={viewPlanDate}
                   onChange={(e) => setViewPlanDate(e.target.value)}
                 />
-                <button className="nb-btn" onClick={() => addToPlan(viewingRecipe, 'shared', viewPlanDate, viewPortions)}>+ Shared</button>
-                <button className="nb-btn" onClick={() => addToPlan(viewingRecipe, 'kids', viewPlanDate, viewPortions)}>+ Kids</button>
+                {activeStreams.map((s) => (
+                  <button
+                    key={s.id}
+                    className="nb-btn"
+                    onClick={() => addToPlan(viewingRecipe, s, viewPlanDate, viewPortions)}
+                  >
+                    + {s.name}
+                  </button>
+                ))}
                 <button
                   className="nb-btn primary"
                   onClick={() => {
@@ -1491,6 +2639,202 @@ export function App() {
         );
       })()}
 
+      {/* SCAN SHELF REVIEW MODAL */}
+      {scannedItems && (
+        <div
+          onClick={() => setScannedItems(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(26, 26, 24, 0.65)',
+            display: 'grid',
+            placeItems: 'center',
+            padding: 14,
+            zIndex: 110,
+          }}
+        >
+          <div
+            className="nb-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: '100%', maxWidth: 660, maxHeight: '90vh', overflowY: 'auto', padding: 16, display: 'grid', gap: 12 }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18 }}>Review Scanned Items ({scannedItems.length})</h2>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                  EDIT QUANTITIES, UNITS OR ZONES BEFORE STASHING
+                </div>
+              </div>
+              <button className="nb-btn" onClick={() => setScannedItems(null)}>✕</button>
+            </div>
+
+            <div style={{ display: 'grid', gap: 8 }}>
+              {scannedItems.map((it, idx) => (
+                <div key={it.id} style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', paddingBottom: 8, borderBottom: '1px solid var(--rule)' }}>
+                  <input
+                    className="nb-input"
+                    style={{ flex: '2 1 140px', fontSize: 12 }}
+                    value={it.name}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setScannedItems((prev) => prev ? prev.map((x, i) => i === idx ? { ...x, name: val } : x) : null);
+                    }}
+                  />
+                  <input
+                    className="nb-input mono"
+                    type="number"
+                    min={1}
+                    style={{ width: 54, fontSize: 12 }}
+                    value={it.quantity}
+                    onChange={(e) => {
+                      const val = Math.max(1, Number(e.target.value) || 1);
+                      setScannedItems((prev) => prev ? prev.map((x, i) => i === idx ? { ...x, quantity: val } : x) : null);
+                    }}
+                  />
+                  <select
+                    className="nb-input"
+                    style={{ width: 84, fontSize: 11 }}
+                    value={it.unit}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setScannedItems((prev) => prev ? prev.map((x, i) => i === idx ? { ...x, unit: val } : x) : null);
+                    }}
+                  >
+                    {COMMON_UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
+                  </select>
+                  <select
+                    className="nb-input"
+                    style={{ width: 115, fontSize: 11 }}
+                    value={it.zone_id}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setScannedItems((prev) => prev ? prev.map((x, i) => i === idx ? { ...x, zone_id: val } : x) : null);
+                    }}
+                  >
+                    {activeZones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
+                  </select>
+                  <button
+                    type="button"
+                    className="nb-btn danger"
+                    style={{ padding: '2px 7px', fontSize: 10 }}
+                    onClick={() => setScannedItems((prev) => prev ? prev.filter((_, i) => i !== idx) : null)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', paddingTop: 6 }}>
+              <button type="button" className="nb-btn" onClick={() => setScannedItems(null)}>Cancel</button>
+              <button type="button" className="nb-btn tape" disabled={Boolean(busy) || !scannedItems.length} onClick={commitScannedItems}>
+                + Stash All ({scannedItems.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PUT AWAY MODAL (DOCKET -> ZONES) */}
+      {putAwayItems && (
+        <div
+          onClick={() => setPutAwayItems(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(26, 26, 24, 0.65)',
+            display: 'grid',
+            placeItems: 'center',
+            padding: 14,
+            zIndex: 110,
+          }}
+        >
+          <div
+            className="nb-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: '100%', maxWidth: 660, maxHeight: '90vh', overflowY: 'auto', padding: 16, display: 'grid', gap: 12 }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18 }}>Put Away Groceries ({putAwayItems.filter((i) => i.include).length})</h2>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                  ZONES SUGGESTED FROM EXISTING STOCK &amp; AISLE · EXISTING ITEMS WILL INCREMENT
+                </div>
+              </div>
+              <button className="nb-btn" onClick={() => setPutAwayItems(null)}>✕</button>
+            </div>
+
+            <div style={{ display: 'grid', gap: 8 }}>
+              {putAwayItems.map((it, idx) => (
+                <div key={it.docket_id} style={{ display: 'grid', gap: 4, paddingBottom: 8, borderBottom: '1px solid var(--rule)', opacity: it.include ? 1 : 0.45 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <input
+                      type="checkbox"
+                      checked={it.include}
+                      onChange={() => setPutAwayItems((prev) => prev ? prev.map((x, i) => i === idx ? { ...x, include: !x.include } : x) : null)}
+                      style={{ width: 16, height: 16 }}
+                    />
+                    <strong style={{ flex: '2 1 130px', fontSize: 13 }}>{it.name}</strong>
+                    <input
+                      className="nb-input mono"
+                      type="number"
+                      min={1}
+                      style={{ width: 54, fontSize: 12 }}
+                      value={it.quantity}
+                      onChange={(e) => {
+                        const val = Math.max(1, Number(e.target.value) || 1);
+                        setPutAwayItems((prev) => prev ? prev.map((x, i) => i === idx ? { ...x, quantity: val } : x) : null);
+                      }}
+                    />
+                    <select
+                      className="nb-input"
+                      style={{ width: 82, fontSize: 11 }}
+                      value={it.unit}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPutAwayItems((prev) => prev ? prev.map((x, i) => i === idx ? { ...x, unit: val } : x) : null);
+                      }}
+                    >
+                      {COMMON_UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
+                    </select>
+                    <select
+                      className="nb-input"
+                      style={{ width: 125, fontSize: 11 }}
+                      value={it.zone_id}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const z = activeZones.find((zn) => zn.id === val);
+                        setPutAwayItems((prev) =>
+                          prev
+                            ? prev.map((x, i) =>
+                                i === idx
+                                  ? { ...x, zone_id: val, status: z?.kind === 'fridge' ? 'fresh' : 'stocked' }
+                                  : x
+                              )
+                            : null
+                        );
+                      }}
+                    >
+                      {activeZones.map((z) => <option key={z.id} value={z.id}>→ {z.name}</option>)}
+                    </select>
+                  </div>
+                  <div className="mono" style={{ fontSize: 10, color: 'var(--tape)', paddingLeft: 24 }}>
+                    {it.reason}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', paddingTop: 6 }}>
+              <button type="button" className="nb-btn" onClick={() => setPutAwayItems(null)}>Cancel</button>
+              <button type="button" className="nb-btn tape" disabled={Boolean(busy)} onClick={commitPutAway}>
+                ✓ Confirm &amp; Put Away ({putAwayItems.filter((i) => i.include).length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Mobile Sticky Bottom Nav */}
       <nav className="bottom-nav">
         <button className={tab === 'archive' ? 'active' : ''} onClick={() => setTab('archive')}>
@@ -1499,7 +2843,7 @@ export function App() {
         </button>
         <button className={tab === 'plan' ? 'active' : ''} onClick={() => setTab('plan')}>
           <span>Plan</span>
-          <span>{plan.length}</span>
+          <span>{weekMealsCount}</span>
         </button>
         <button className={tab === 'docket' ? 'active' : ''} onClick={() => setTab('docket')}>
           <span>Docket</span>
