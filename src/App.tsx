@@ -166,6 +166,25 @@ interface ExpeditedPlan {
   steps: ExpeditedStep[];
 }
 
+interface KitchenIdea {
+  title: string;
+  pitch: string;
+  est_mins: number;
+  uses_from_stock: Array<{ name: string; zone?: string; is_use_soon?: boolean }>;
+  missing_items: string[];
+  matched_recipe_id?: string | null;
+  matched_recipe_title?: string | null;
+}
+
+const IDEA_PRESETS: Array<{ label: string; prompt: string }> = [
+  { label: 'Breakfast', prompt: 'Warm, satisfying breakfast using what we have in stock' },
+  { label: 'Quick Lunch', prompt: 'Fast 15-20 minute lunch from what is in the fridge and cupboard' },
+  { label: 'Sweet Bake', prompt: 'Homemade sweet bake or treat (cake, cookies, traybake, crumble)' },
+  { label: 'Use-Soon Rescue', prompt: 'Meal or dish that uses up our use_soon and soon-to-expire ingredients first' },
+  { label: 'Midweek Dinner', prompt: 'Proper, flavourful midweek dinner with minimal fuss' },
+  { label: 'Snack / Dip', prompt: 'Quick homemade snack, dip, or nibbles' },
+];
+
 const FALLBACK_STREAMS: PlanStream[] = [
   { id: 'shared', household_id: '', name: 'Shared', default_portions: 4, sort_order: 1, archived: false },
   { id: 'us', household_id: '', name: 'Adults', default_portions: 2, sort_order: 2, archived: false },
@@ -239,6 +258,32 @@ function normalizeKey(name: string, unit: string): string {
   const cleanName = name.trim().toLowerCase().replace(/\s+/g, ' ');
   const cleanUnit = (unit || '').trim().toLowerCase();
   return `${cleanName}|${cleanUnit}`;
+}
+
+function normalizeIngredientForMatch(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean)
+    .map((word) => {
+      if (word.length > 4 && word.endsWith('ies')) return word.slice(0, -3) + 'y';
+      if (word.length > 4 && word.endsWith('oes')) return word.slice(0, -2);
+      if (word.length > 3 && word.endsWith('s') && !word.endsWith('ss') && !word.endsWith('us') && !word.endsWith('is')) {
+        return word.slice(0, -1);
+      }
+      return word;
+    })
+    .join(' ');
+}
+
+function isSameIngredientName(a: string, b: string): boolean {
+  const na = normalizeIngredientForMatch(a);
+  const nb = normalizeIngredientForMatch(b);
+  return na.length >= 2 && na === nb;
 }
 
 function daysBetweenISO(fromISO: string, toISO: string): number {
@@ -502,6 +547,16 @@ export function App() {
   const [expeditedPlan, setExpeditedPlan] = useState<ExpeditedPlan | null>(null);
   const [cookNote, setCookNote] = useState('');
   const [doneSteps, setDoneSteps] = useState<Record<string, boolean>>({});
+
+  // Kitchen Ideas (what can we cook from storage?)
+  const [showIdeasModal, setShowIdeasModal] = useState(false);
+  const [ideasPrompt, setIdeasPrompt] = useState('');
+  const [ideasStockMode, setIdeasStockMode] = useState<'in_stock_only' | 'flexible'>('in_stock_only');
+  const [ideasPrioritiseUseSoon, setIdeasPrioritiseUseSoon] = useState(true);
+  const [ideasResults, setIdeasResults] = useState<KitchenIdea[]>([]);
+  const [ideasSummary, setIdeasSummary] = useState<string | null>(null);
+  const [ideasLoading, setIdeasLoading] = useState(false);
+  const [savingIdeaIdx, setSavingIdeaIdx] = useState<number | null>(null);
 
   const upcomingDates = useMemo(
     () => Array.from({ length: 7 }, (_, i) => addDaysISO(weekStartISO, i)),
@@ -1695,12 +1750,8 @@ export function App() {
   }
 
   function suggestZoneForDocketItem(item: DocketItem): { zone: StorageZone | undefined; reason: string; status: InventoryItem['status'] } {
-    const q = item.name.trim().toLowerCase();
-
-    // 1. Check existing inventory for exact or close name match
-    const invMatch = inventory.find(
-      (i) => i.name.trim().toLowerCase() === q || (q.length >= 4 && (i.name.toLowerCase().includes(q) || q.includes(i.name.toLowerCase())))
-    );
+    // 1. Check existing inventory for exact normalized name match
+    const invMatch = inventory.find((i) => isSameIngredientName(i.name, item.name));
     if (invMatch) {
       const matchedZone =
         (invMatch.zone_id ? activeZones.find((z) => z.id === invMatch.zone_id) : undefined) ||
@@ -2070,6 +2121,134 @@ export function App() {
     }
   }
 
+  // ---- KITCHEN IDEAS (INVENTORY-AWARE SUGGESTIONS) ----
+  async function runSuggestIdeas(e?: React.FormEvent, overridePrompt?: string) {
+    if (e) e.preventDefault();
+    const brief = (overridePrompt !== undefined ? overridePrompt : ideasPrompt).trim();
+    if (!brief) return;
+
+    const stockedItems = inventory
+      .filter((i) => i.status !== 'out' && (i.quantity ?? 1) > 0)
+      .map((i) => {
+        const z =
+          (i.zone_id ? activeZones.find((zn) => zn.id === i.zone_id) : undefined) ||
+          activeZones.find((zn) => zn.kind === i.zone);
+        return {
+          name: i.name,
+          quantity: i.quantity ?? 1,
+          unit: i.unit || 'item',
+          status: i.status,
+          zone: z?.name || i.zone || 'Kitchen',
+          expiry_date: i.expiry_date || null,
+          notes: i.notes || null,
+        };
+      });
+
+    setIdeasLoading(true);
+    setStatusMsg(null);
+    try {
+      const { data, error } = await supabase.functions.invoke('suggest-ideas', {
+        body: {
+          brief,
+          stock_mode: ideasStockMode,
+          prioritise_use_soon: ideasPrioritiseUseSoon,
+          today: todayISO,
+          inventory: stockedItems,
+          existing_recipes: recipes.map((r) => ({ id: r.id, title: r.title })),
+        },
+      });
+      if (error) throw error;
+      setIdeasSummary(data?.summary ? String(data.summary) : null);
+      setIdeasResults(Array.isArray(data?.ideas) ? (data.ideas as KitchenIdea[]) : []);
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Ideas failed. Make sure suggest-ideas Edge Function is deployed.');
+    } finally {
+      setIdeasLoading(false);
+    }
+  }
+
+  async function turnIdeaIntoRecipe(idea: KitchenIdea, idx: number) {
+    if (!household) return;
+    setSavingIdeaIdx(idx);
+    setBusy(`Building full recipe for "${idea.title}"...`);
+    setStatusMsg(null);
+    try {
+      const stockList = (idea.uses_from_stock || []).map((u) => u.name).join(', ');
+      const missingList = (idea.missing_items || []).join(', ');
+      const rawText = [
+        `Write a complete, restaurant-quality UK-metric home recipe for: ${idea.title}.`,
+        `Concept: ${idea.pitch}.`,
+        `Target total time: around ${idea.est_mins || 30} minutes.`,
+        stockList ? `Key ingredients we have in stock to use: ${stockList}.` : '',
+        missingList ? `Additional ingredients allowed: ${missingList}.` : 'Keep to stocked ingredients and basic kitchen staples (salt, pepper, oil, water).',
+        'Include realistic quantities in UK metric (g, ml, tbsp, tsp) and clear timed steps.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const { data: parsed, error } = await supabase.functions.invoke('capture-recipe', {
+        body: { rawText },
+      });
+      if (error) throw error;
+
+      const { data: saved, error: insErr } = await supabase
+        .from('recipes')
+        .insert({
+          household_id: household.id,
+          title: parsed.title || idea.title,
+          description: parsed.description || idea.pitch || '',
+          source_url: null,
+          active_mins: parsed.active_mins || Math.min(20, idea.est_mins || 20),
+          total_mins: parsed.total_mins || idea.est_mins || 30,
+          base_portions: parsed.base_portions || 2,
+          is_batch_cookable: Boolean(parsed.is_batch_cookable),
+          ingredients: parsed.ingredients || [],
+          steps: parsed.steps || [],
+        })
+        .select()
+        .single();
+      if (insErr) throw insErr;
+
+      setSelectedRecipeId(saved.id);
+      setShowIdeasModal(false);
+      await loadHouseholdAndData(session!.user.id);
+      openRecipe(saved as Recipe);
+      setStatusMsg(`Saved "${saved.title}" to your Archive.`);
+    } catch (err: any) {
+      setStatusMsg(err?.message || 'Could not generate full recipe');
+    } finally {
+      setSavingIdeaIdx(null);
+      setBusy(null);
+    }
+  }
+
+  async function addMissingIdeaItemsToDocket(idea: KitchenIdea) {
+    if (!household || !idea.missing_items?.length) return;
+    const rows = idea.missing_items
+      .map((m) => m.trim())
+      .filter(Boolean)
+      .map((name) => ({
+        household_id: household.id,
+        week_start: shopFrom,
+        name,
+        qty: 1,
+        unit: 'item',
+        aisle: 'Other',
+        is_pantry: false,
+        checked: false,
+        source: 'manual',
+        notes: idea.title,
+      }));
+    if (!rows.length) return;
+    const { error } = await supabase.from('docket_items').insert(rows);
+    if (error) {
+      setStatusMsg(`Could not add items to Docket: ${error.message}`);
+      return;
+    }
+    if (session?.user?.id) await loadHouseholdAndData(session.user.id);
+    setStatusMsg(`Added ${rows.length} missing item(s) for "${idea.title}" to your Docket.`);
+  }
+
   const scopedDocket = useMemo(() => {
     if (showAllDocket) return docket;
     return docket.filter(
@@ -2095,13 +2274,12 @@ export function App() {
   }, [visibleDocket]);
 
   function findInStockZone(itemName: string): string | null {
-    const q = itemName.trim().toLowerCase();
-    if (q.length < 3) return null;
+    if (itemName.trim().length < 2) return null;
     const hit = inventory.find(
       (i) =>
         (i.status === 'stocked' || i.status === 'fresh') &&
         (i.quantity ?? 1) > 0 &&
-        (i.name.toLowerCase().includes(q) || q.includes(i.name.toLowerCase()))
+        isSameIngredientName(i.name, itemName)
     );
     if (!hit) return null;
     const z =
@@ -2245,6 +2423,14 @@ export function App() {
                 onChange={handleCapturePhoto}
               />
             </label>
+            <button
+              type="button"
+              className="nb-btn"
+              disabled={Boolean(busy)}
+              onClick={() => setShowIdeasModal(true)}
+            >
+              ★ Ideas
+            </button>
           </form>
 
           {recipes.length > 0 && (
@@ -2925,6 +3111,9 @@ export function App() {
                 </label>
                 <button type="button" className={`nb-btn ${showBulkCatalog ? 'primary' : ''}`} onClick={() => setShowBulkCatalog((v) => !v)}>
                   ⚡ Bulk Add
+                </button>
+                <button type="button" className="nb-btn tape" onClick={() => setShowIdeasModal(true)}>
+                  ★ Ideas
                 </button>
                 <button type="button" className={`nb-btn ${showZoneManager ? 'primary' : ''}`} onClick={() => setShowZoneManager((v) => !v)}>
                   ⚙ Zones
@@ -4018,6 +4207,192 @@ export function App() {
                 + Stash All ({scannedItems.length})
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* KITCHEN IDEAS MODAL (WHAT TO COOK FROM STORAGE) */}
+      {showIdeasModal && (
+        <div
+          onClick={() => setShowIdeasModal(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(26, 26, 24, 0.65)',
+            display: 'grid',
+            placeItems: 'center',
+            padding: 14,
+            zIndex: 115,
+          }}
+        >
+          <div
+            className="nb-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: '100%', maxWidth: 680, maxHeight: '92vh', overflowY: 'auto', padding: 16, display: 'grid', gap: 12 }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18 }}>★ Kitchen Ideas</h2>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                  SUGGESTIONS BUILT FROM YOUR {inventory.filter((i) => i.status !== 'out' && (i.quantity ?? 1) > 0).length} STOCKED ITEMS
+                </div>
+              </div>
+              <button type="button" className="nb-btn" onClick={() => setShowIdeasModal(false)}>✕</button>
+            </div>
+
+            {/* Preset Chips */}
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {IDEA_PRESETS.map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  className="nb-btn"
+                  style={{ fontSize: 10, padding: '3px 8px' }}
+                  disabled={ideasLoading}
+                  onClick={() => {
+                    setIdeasPrompt(p.prompt);
+                    runSuggestIdeas(undefined, p.prompt);
+                  }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={runSuggestIdeas} style={{ display: 'grid', gap: 10 }}>
+              <textarea
+                className="nb-textarea"
+                rows={3}
+                value={ideasPrompt}
+                onChange={(e) => setIdeasPrompt(e.target.value)}
+                placeholder="What are you in the mood for? (e.g. a sweet bake with the kids, warm weekend breakfast, something using up the hispi cabbage...)"
+              />
+
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className={`nb-btn ${ideasStockMode === 'in_stock_only' ? 'primary' : ''}`}
+                  style={{ fontSize: 10, padding: '4px 8px' }}
+                  onClick={() => setIdeasStockMode('in_stock_only')}
+                >
+                  In Stock Only
+                </button>
+                <button
+                  type="button"
+                  className={`nb-btn ${ideasStockMode === 'flexible' ? 'primary' : ''}`}
+                  style={{ fontSize: 10, padding: '4px 8px' }}
+                  onClick={() => setIdeasStockMode('flexible')}
+                >
+                  Flexible (1–2 Extras)
+                </button>
+                <button
+                  type="button"
+                  className={`nb-btn ${ideasPrioritiseUseSoon ? 'primary' : ''}`}
+                  style={{ fontSize: 10, padding: '4px 8px' }}
+                  onClick={() => setIdeasPrioritiseUseSoon((v) => !v)}
+                >
+                  {ideasPrioritiseUseSoon ? '✓ Prioritise Use-Soon' : 'Prioritise Use-Soon'}
+                </button>
+                <button
+                  type="submit"
+                  className="nb-btn tape"
+                  style={{ marginLeft: 'auto' }}
+                  disabled={ideasLoading || !ideasPrompt.trim()}
+                >
+                  {ideasLoading ? 'Thinking...' : '★ Suggest Ideas'}
+                </button>
+              </div>
+            </form>
+
+            {ideasSummary && (
+              <div style={{ background: '#F7F4ED', padding: '8px 10px', fontSize: 12, borderLeft: '3px solid var(--tape)' }}>
+                {ideasSummary}
+              </div>
+            )}
+
+            {ideasResults.length > 0 && (
+              <div style={{ display: 'grid', gap: 10 }}>
+                {ideasResults.map((idea, idx) => {
+                  const matchedRec = idea.matched_recipe_id
+                    ? recipes.find((r) => r.id === idea.matched_recipe_id)
+                    : null;
+                  const missing = idea.missing_items || [];
+                  const isReady = missing.length === 0;
+                  return (
+                    <div key={idx} className="nb-card" style={{ padding: 12, display: 'grid', gap: 8 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 15 }}>{idea.title}</strong>
+                        <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>~{idea.est_mins}m</span>
+                          {isReady ? (
+                            <span className="tape-tag">READY TO COOK</span>
+                          ) : (
+                            <span className="tape-tag amber">+{missing.length} NEEDED</span>
+                          )}
+                          {matchedRec && <span className="tape-tag">IN ARCHIVE</span>}
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: 13 }}>{idea.pitch}</div>
+
+                      {(idea.uses_from_stock || []).length > 0 && (
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span className="mono" style={{ fontSize: 10, color: 'var(--muted)', fontWeight: 700 }}>USES:</span>
+                          {idea.uses_from_stock.map((u, ui) => (
+                            <span
+                              key={ui}
+                              className={`tape-tag ${u.is_use_soon ? 'amber' : ''}`}
+                              style={{ fontSize: 10 }}
+                            >
+                              {u.name}{u.zone ? ` (${u.zone})` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {!isReady && (
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--amber-ink)' }}>
+                          <strong>Missing:</strong> {missing.join(', ')}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 6, borderTop: '1px solid var(--rule)' }}>
+                        {matchedRec ? (
+                          <button
+                            type="button"
+                            className="nb-btn primary"
+                            onClick={() => {
+                              setShowIdeasModal(false);
+                              openRecipe(matchedRec);
+                            }}
+                          >
+                            Open in Archive
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="nb-btn tape"
+                            disabled={savingIdeaIdx !== null || Boolean(busy)}
+                            onClick={() => turnIdeaIntoRecipe(idea, idx)}
+                          >
+                            {savingIdeaIdx === idx ? 'Building Recipe...' : '★ Turn into Full Recipe'}
+                          </button>
+                        )}
+                        {!isReady && (
+                          <button
+                            type="button"
+                            className="nb-btn"
+                            onClick={() => addMissingIdeaItemsToDocket(idea)}
+                          >
+                            + Missing to Docket
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}

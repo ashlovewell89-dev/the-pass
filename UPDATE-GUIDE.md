@@ -1,30 +1,13 @@
-# THE PASS — v6.1 Complete Update (Multi-Dish Service Expediter + Recipe Versioning + Write/Paste Sheet)
+# THE PASS — v6.5 Complete Update (Kitchen Ideas + Stock Matching Fix + Multi-Dish Service Mode + Versioning)
 
-## Step 1: Run the SQL Migration in Supabase (30 seconds)
-1. Open **Supabase Dashboard -> SQL Editor -> New Query**.
-2. Paste `supabase/migrations/20270101_v6_recipe_versions.sql` and click **Run**.
-   *(Skip if you already ran v6. If you haven't run `20270101_v4_streams_prep_storage.sql`, run that too.)*
-
-## Step 2: Deploy the New `plan-service` Edge Function (1 minute)
-1. Open **Supabase Dashboard -> Edge Functions -> Deploy a new function** (or CLI: `supabase functions deploy plan-service`).
-2. Name it `plan-service` and paste `supabase/functions/plan-service/index.ts`.
+## Step 1: Deploy the New `suggest-ideas` Edge Function (1 minute)
+1. Open **Supabase Dashboard -> Edge Functions -> Deploy a new function** (or CLI: `supabase functions deploy suggest-ideas`).
+2. Name it `suggest-ideas` and paste `supabase/functions/suggest-ideas/index.ts`.
 3. Uses your existing `GEMINI_API_KEY` secret and `gemini-3.5-flash-lite`.
 
-## Step 3: Upload the Files to GitHub (2 minutes)
-Extract `the-pass-github-update-v6.1.zip` directly into the root of your repository, overwriting:
-- `src/App.tsx`
-- `src/index.css`
-- `src/main.tsx`
-- `public/sw.js`
-- `public/_headers`
-- `supabase/functions/plan-service/index.ts`
-- `supabase/functions/scan-inventory/index.ts`
-- `supabase/migrations/20270101_v4_streams_prep_storage.sql`
-- `supabase/migrations/20270101_v6_recipe_versions.sql`
+## Step 2: Update `src/App.tsx` on GitHub (1 minute)
+- Overwrite `src/App.tsx` in your repo (or extract the whole `v6.5` zip into your repo root), commit to `main`, and wait for Cloudflare's green **Success** build.
 
-Commit and push to `main`, and wait for Cloudflare's green **Success** build.
-
-## What's New in v6.1
-- **Multi-Dish Service Mode & AI Expediter:** Tap **🔥 Serve Day** on any day in Plan (or **Load Today's Plan** / **+ Add Dish** in Service Mode) to combine mains, sides, or staggered Kids + Adults meals on one firing board with per-dish serve times, unified Mise en Place, Kitchen Kit toggles, and **★ Optimize Service** for oven-temp compromises and re-timed firing schedules.
-- **Recipe Editing & Versioning:** Edit any recipe with recent Cook's Log notes pinned at the top, save fixes or bump `v1.0 -> v1.1 / v2.0`, and restore snapshots from Revision History.
-- **Cleaner Recipe Adding (`✎ Write / Paste`):** Compact URL bar + full lined-notebook sheet with AI Parse and Manual Spec modes.
+## What's New in v6.5
+- **★ Kitchen Ideas Modal (Archive & Zones):** Describe what you want to make (breakfast, sweet bake, quick lunch, use-soon rescue) or tap a preset chip to get 4 tailored ideas built directly from your stocked Zones—with **In Stock Only** vs **Flexible (1–2 Extras)** toggles, one-tap **★ Turn into Full Recipe** (saves straight to Archive), and **+ Missing to Docket**.
+- **Includes all v6–v6.4 updates:** Exact normalized stock matching (no more peanut butter matching butter), sequential Service Mode steps, Clear Ticket button, Start Now forward-clock mode, Multi-Dish AI Expediter, Recipe Versioning, and Write/Paste Notebook Sheet.
