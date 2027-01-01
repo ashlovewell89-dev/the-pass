@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from './lib/supabase';
 import { AuthGate } from './components/AuthGate';
-import { buildServeTimeSchedule, type MethodStep } from './lib/kitchen-logic';
+import type { MethodStep } from './lib/kitchen-logic';
 
 type Tab = 'archive' | 'plan' | 'docket' | 'inventory' | 'service';
 type ZoneKind = 'fridge' | 'freezer' | 'cupboard' | 'pantry' | 'other';
@@ -260,6 +260,35 @@ function addMinutesToHHMM(hhmm: string, minsToAdd: number): string {
   const nh = Math.floor(total / 60);
   const nm = total % 60;
   return `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
+}
+
+function buildSequentialServeSchedule(steps: MethodStep[], targetServeHHMM: string) {
+  const ordered = [...steps].sort((a, b) => (a.step_num || 0) - (b.step_num || 0));
+  const totalMins = ordered.reduce((sum, s) => sum + Math.max(1, Number(s.duration_mins) || 1), 0);
+  const [sh, sm] = (targetServeHHMM || '19:00').split(':').map(Number);
+  const serveTotal = (sh || 0) * 60 + (sm || 0);
+  let cursor = serveTotal - totalMins;
+
+  return ordered.map((s, idx) => {
+    const dur = Math.max(1, Number(s.duration_mins) || 1);
+    const startMins = cursor;
+    const endMins = cursor + dur;
+    cursor = endMins;
+
+    const fmt = (m: number) => {
+      const norm = ((Math.round(m) % 1440) + 1440) % 1440;
+      return `${String(Math.floor(norm / 60)).padStart(2, '0')}:${String(norm % 60).padStart(2, '0')}`;
+    };
+
+    return {
+      ...s,
+      order_index: idx,
+      sort_mins: startMins,
+      clock_start: fmt(startMins),
+      clock_end: fmt(endMins),
+      duration_mins: dur,
+    };
+  });
 }
 
 // Parse quick bulk-catalog lines like "Tinned tomatoes x4", "500g Basmati rice", "2 jars pesto"
@@ -1935,20 +1964,7 @@ export function App() {
     [recipes, selectedRecipeId]
   );
 
-  const effectiveTicket = useMemo<ServiceDish[]>(() => {
-    if (serviceTicket.length > 0) return serviceTicket;
-    if (activeRecipe) {
-      return [
-        {
-          ticketId: `default-${activeRecipe.id}`,
-          recipeId: activeRecipe.id,
-          serveTime,
-          portions: activeRecipe.base_portions || 2,
-        },
-      ];
-    }
-    return [];
-  }, [serviceTicket, activeRecipe, serveTime]);
+  const effectiveTicket = serviceTicket;
 
   const ticketRecipeIds = useMemo(
     () => Array.from(new Set(effectiveTicket.map((d) => d.recipeId))),
@@ -1961,24 +1977,28 @@ export function App() {
   }, [cookLogs, selectedRecipeId, effectiveTicket]);
 
   const mergedSteps = useMemo<ExpeditedStep[]>(() => {
-    const all: ExpeditedStep[] = [];
+    const all: Array<ExpeditedStep & { _sortMins: number; _orderIdx: number }> = [];
     for (const dish of effectiveTicket) {
       const rec = recipes.find((r) => r.id === dish.recipeId);
       if (!rec?.steps?.length) continue;
-      const sched = buildServeTimeSchedule(rec.steps, dish.serveTime || serveTime);
+      const sched = buildSequentialServeSchedule(rec.steps, dish.serveTime || serveTime);
       for (const s of sched) {
         all.push({
-          key: `${dish.ticketId}-${s.step_num}`,
+          key: `${dish.ticketId}-${s.step_num}-${s.order_index}`,
           clock_start: s.clock_start,
           clock_end: s.clock_end,
           duration_mins: s.duration_mins,
           dishTitle: rec.title,
           streamLabel: dish.streamLabel,
           text: s.text,
+          _sortMins: s.sort_mins,
+          _orderIdx: s.order_index,
         });
       }
     }
-    return all.sort((a, b) => a.clock_start.localeCompare(b.clock_start));
+    return all
+      .sort((a, b) => (a._sortMins !== b._sortMins ? a._sortMins - b._sortMins : a._orderIdx - b._orderIdx))
+      .map(({ _sortMins, _orderIdx, ...step }) => step);
   }, [effectiveTicket, recipes, serveTime]);
 
   const displaySteps = expeditedPlan ? expeditedPlan.steps : mergedSteps;
@@ -3116,6 +3136,19 @@ export function App() {
                 <button type="button" className="nb-btn" onClick={() => loadDayIntoService(todayISO)}>
                   Load Today&apos;s Plan
                 </button>
+                {serviceTicket.length > 0 && (
+                  <button
+                    type="button"
+                    className="nb-btn danger"
+                    onClick={() => {
+                      setServiceTicket([]);
+                      setExpeditedPlan(null);
+                      setDoneSteps({});
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`nb-btn ${serviceTimingMode === 'start_now' ? 'tape' : ''}`}
