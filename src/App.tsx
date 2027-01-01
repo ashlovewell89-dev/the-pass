@@ -503,6 +503,8 @@ export function App() {
   const [prepTitleInputs, setPrepTitleInputs] = useState<Record<string, string>>({});
   const [prepTimeInputs, setPrepTimeInputs] = useState<Record<string, string>>({});
   const [prepRecipeInputs, setPrepRecipeInputs] = useState<Record<string, string>>({});
+  const [openMealFormDays, setOpenMealFormDays] = useState<Record<string, boolean>>({});
+  const [openPrepFormDays, setOpenPrepFormDays] = useState<Record<string, boolean>>({});
 
   // Docket / Shopping window states
   const [shopFrom, setShopFrom] = useState<string>(() => getMondayOfWeek(formatLocalDateISO(0)));
@@ -575,6 +577,27 @@ export function App() {
       streams.find((s) => s.id === streamId || s.name.toLowerCase() === streamId.toLowerCase()) ||
       FALLBACK_STREAMS.find((s) => s.id === streamId || s.name.toLowerCase() === streamId.toLowerCase());
     return match ? match.name : streamId;
+  }
+
+  function getStreamSortOrder(streamId: string): number {
+    const match =
+      streams.find((s) => s.id === streamId || s.name.toLowerCase() === streamId.toLowerCase()) ||
+      FALLBACK_STREAMS.find((s) => s.id === streamId || s.name.toLowerCase() === streamId.toLowerCase());
+    if (match) return match.sort_order;
+    const lower = streamId.toLowerCase();
+    if (lower.includes('breakfast') || lower.includes('brunch')) return 100;
+    if (lower.includes('lunch')) return 200;
+    if (lower.includes('snack')) return 250;
+    if (lower.includes('dinner') || lower.includes('supper') || lower.includes('tea')) return 300;
+    return 400;
+  }
+
+  function getStreamAccentColor(label: string): string {
+    const lower = label.toLowerCase();
+    if (lower.includes('breakfast') || lower.includes('brunch')) return '#C88A2E';
+    if (lower.includes('lunch')) return '#4A7C59';
+    if (lower.includes('dinner') || lower.includes('supper') || lower.includes('tea')) return '#2C2C2A';
+    return '#8A867E';
   }
 
   useEffect(() => {
@@ -2647,24 +2670,64 @@ export function App() {
               const dayPreps = prepTasks.filter((t) => t.prep_date === isoDate);
               const dayEvents = calEvents.filter((ev) => ev.date === isoDate);
               const chosenStreamId = dayStreamChoice[isoDate] || activeStreams[0]?.id || 'shared';
+              const isMealFormOpen = Boolean(openMealFormDays[isoDate]);
+              const isPrepFormOpen = Boolean(openPrepFormDays[isoDate]);
+
+              // Group meals by stream label and sort by custom stream sort_order
+              const groupedMap = new Map<string, { label: string; order: number; entries: PlanEntry[] }>();
+              for (const entry of dayEntries) {
+                const label = resolveStreamLabel(entry.stream_id);
+                const key = label.toLowerCase();
+                const existing = groupedMap.get(key);
+                if (existing) {
+                  existing.entries.push(entry);
+                } else {
+                  groupedMap.set(key, {
+                    label,
+                    order: getStreamSortOrder(entry.stream_id),
+                    entries: [entry],
+                  });
+                }
+              }
+              const groupedStreams = Array.from(groupedMap.values()).sort((a, b) =>
+                a.order !== b.order ? a.order - b.order : a.label.localeCompare(b.label)
+              );
 
               return (
                 <div key={isoDate} className="nb-card" style={{ padding: 12, display: 'grid', gap: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <strong style={{ fontSize: 14 }}>{formatDayLabel(isoDate)}</strong>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 15 }}>{formatDayLabel(isoDate)}</strong>
                       {isoDate === todayISO && <span className="tape-tag">TODAY</span>}
                       {dayPreps.length > 0 && (
                         <span className="tape-tag amber">
                           PREP {dayPreps.filter((t) => t.completed).length}/{dayPreps.length}
                         </span>
                       )}
-                    </div>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                       {dayEvents.some((e) => e.impacts_dinner) && (
                         <span className="mono" style={{ fontSize: 10, padding: '2px 6px', background: 'var(--danger)', color: '#fff' }}>
                           DINNER IMPACT
                         </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className={`nb-btn ${isMealFormOpen ? 'primary' : ''}`}
+                        style={{ padding: '2px 8px', fontSize: 10 }}
+                        onClick={() => setOpenMealFormDays((prev) => ({ ...prev, [isoDate]: !prev[isoDate] }))}
+                      >
+                        {isMealFormOpen ? 'Done' : '+ Meal'}
+                      </button>
+                      {!prepTableMissing && (
+                        <button
+                          type="button"
+                          className={`nb-btn ${isPrepFormOpen ? 'primary' : ''}`}
+                          style={{ padding: '2px 8px', fontSize: 10 }}
+                          onClick={() => setOpenPrepFormDays((prev) => ({ ...prev, [isoDate]: !prev[isoDate] }))}
+                        >
+                          {isPrepFormOpen ? 'Done Prep' : '+ Prep'}
+                        </button>
                       )}
                       {dayEntries.some((e) => Boolean(e.recipe_id) && !e.is_leftover_chain) && (
                         <button
@@ -2679,177 +2742,247 @@ export function App() {
                     </div>
                   </div>
 
-                  {/* MEALS SECTION */}
-                  <div style={{ display: 'grid', gap: 6 }}>
-                    {dayEntries.length === 0 ? (
+                  {/* MEALS SECTION — GROUPED & ORDERED BY STREAM */}
+                  <div style={{ display: 'grid', gap: 8 }}>
+                    {groupedStreams.length === 0 ? (
                       <div style={{ fontSize: 12, color: 'var(--muted)' }}>No meals planned</div>
                     ) : (
-                      dayEntries.map((p) => {
-                        const rec = recipes.find((r) => r.id === p.recipe_id);
+                      groupedStreams.map((group) => {
+                        const accent = getStreamAccentColor(group.label);
                         return (
-                          <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, borderBottom: '1px solid var(--rule)', paddingBottom: 6, fontSize: 13 }}>
+                          <div
+                            key={group.label}
+                            style={{
+                              borderLeft: `3px solid ${accent}`,
+                              paddingLeft: 10,
+                              display: 'grid',
+                              gap: 4,
+                            }}
+                          >
                             <div
-                              style={{ cursor: rec ? 'pointer' : 'default', flex: 1, minWidth: 160 }}
-                              onClick={() => rec && openRecipe(rec)}
+                              className="mono"
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                letterSpacing: '0.06em',
+                                color: accent,
+                                textTransform: 'uppercase',
+                              }}
                             >
-                              <span className="tape-tag">{resolveStreamLabel(p.stream_id)}</span>{' '}
-                              <strong>{rec?.title || p.off_menu_title || 'Meal'}</strong>
-                              {p.is_leftover_chain && <span className="tape-tag amber" style={{ marginLeft: 6 }}>LEFTOVER</span>}
+                              {group.label}
                             </div>
-                            <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-                              <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => updatePlanEntry(p.id, { portions: Math.max(1, p.portions - 1) })}>−</button>
-                              <span className="mono" style={{ fontSize: 11, minWidth: 24, textAlign: 'center' }}>{p.portions}p</span>
-                              <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => updatePlanEntry(p.id, { portions: p.portions + 1 })}>+</button>
-                              <button
-                                type="button"
-                                className={`nb-btn ${p.is_leftover_chain ? 'primary' : ''}`}
-                                style={{ padding: '2px 6px', fontSize: 10 }}
-                                title="Leftovers skip shopping list ingredients"
-                                onClick={() => updatePlanEntry(p.id, { is_leftover_chain: !p.is_leftover_chain })}
-                              >
-                                Leftover
-                              </button>
-                              <button type="button" className="nb-btn danger" style={{ padding: '2px 6px', fontSize: 10 }} onClick={() => removePlanEntry(p.id)}>✕</button>
-                            </div>
+                            {group.entries.map((p, idx) => {
+                              const rec = recipes.find((r) => r.id === p.recipe_id);
+                              return (
+                                <div
+                                  key={p.id}
+                                  style={{
+                                    display: 'flex',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    flexWrap: 'wrap',
+                                    gap: 8,
+                                    paddingTop: idx > 0 ? 4 : 0,
+                                    borderTop: idx > 0 ? '1px dotted var(--rule)' : 'none',
+                                    fontSize: 13,
+                                  }}
+                                >
+                                  <div
+                                    style={{ cursor: rec ? 'pointer' : 'default', flex: 1, minWidth: 160 }}
+                                    onClick={() => rec && openRecipe(rec)}
+                                  >
+                                    <strong>{rec?.title || p.off_menu_title || 'Meal'}</strong>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                    <button
+                                      type="button"
+                                      className="nb-btn"
+                                      style={{ padding: '1px 5px', fontSize: 10 }}
+                                      onClick={() => updatePlanEntry(p.id, { portions: Math.max(1, p.portions - 1) })}
+                                    >
+                                      −
+                                    </button>
+                                    <span className="mono" style={{ fontSize: 11, minWidth: 22, textAlign: 'center', color: 'var(--muted)' }}>
+                                      {p.portions}p
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="nb-btn"
+                                      style={{ padding: '1px 5px', fontSize: 10 }}
+                                      onClick={() => updatePlanEntry(p.id, { portions: p.portions + 1 })}
+                                    >
+                                      +
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="nb-btn"
+                                      style={{
+                                        padding: '1px 6px',
+                                        fontSize: 9,
+                                        background: p.is_leftover_chain ? 'var(--amber-bg)' : 'transparent',
+                                        color: p.is_leftover_chain ? 'var(--amber-ink)' : 'var(--muted)',
+                                        borderColor: p.is_leftover_chain ? 'var(--amber-ink)' : 'var(--rule)',
+                                      }}
+                                      title="Leftovers skip shopping list ingredients"
+                                      onClick={() => updatePlanEntry(p.id, { is_leftover_chain: !p.is_leftover_chain })}
+                                    >
+                                      {p.is_leftover_chain ? '✓ Leftover' : 'Leftover'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="nb-btn"
+                                      style={{ padding: '1px 5px', fontSize: 10, color: 'var(--muted)', borderColor: 'var(--rule)' }}
+                                      onClick={() => removePlanEntry(p.id)}
+                                    >
+                                      ✕
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
                         );
                       })
                     )}
 
-                    {/* Quick-add Meal */}
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <select
-                        className="nb-input"
-                        style={{ flex: '1 1 145px', padding: '5px 6px', fontSize: 12 }}
-                        value={dayRecipeChoice[isoDate] || ''}
-                        onChange={(e) => {
-                          setDayRecipeChoice((prev) => ({ ...prev, [isoDate]: e.target.value }));
-                          if (e.target.value) setOffMenuInputs((prev) => ({ ...prev, [isoDate]: '' }));
-                        }}
-                      >
-                        <option value="">Pick a recipe...</option>
-                        {recipes.map((r) => (
-                          <option key={r.id} value={r.id}>{r.title}</option>
-                        ))}
-                      </select>
-                      <input
-                        className="nb-input"
-                        style={{ flex: '1 1 135px', padding: '5px 8px', fontSize: 12 }}
-                        value={offMenuInputs[isoDate] || ''}
-                        onChange={(e) => {
-                          setOffMenuInputs((prev) => ({ ...prev, [isoDate]: e.target.value }));
-                          if (e.target.value) setDayRecipeChoice((prev) => ({ ...prev, [isoDate]: '' }));
-                        }}
-                        placeholder="...or off-menu"
-                      />
-                      <select
-                        className="nb-input"
-                        style={{ width: 112, padding: '5px 6px', fontSize: 12 }}
-                        value={chosenStreamId}
-                        onChange={(e) => setDayStreamChoice((prev) => ({ ...prev, [isoDate]: e.target.value }))}
-                      >
-                        {activeStreams.map((s) => (
-                          <option key={s.id} value={s.id}>{s.name} ({s.default_portions}p)</option>
-                        ))}
-                      </select>
-                      <button type="button" className="nb-btn primary" style={{ padding: '5px 10px' }} onClick={() => addDayPlanEntry(isoDate)}>
-                        + Meal
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* PREP TASKS SECTION */}
-                  <div className="prep-strip">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong className="stamped" style={{ fontSize: 10, color: 'var(--amber-ink)' }}>PREP TASKS</strong>
-                      {prepTableMissing && (
-                        <span className="mono" style={{ fontSize: 10, color: 'var(--danger)' }}>Run v4 SQL migration</span>
-                      )}
-                    </div>
-
-                    {dayPreps.length > 0 && (
-                      <div style={{ display: 'grid', gap: 5 }}>
-                        {dayPreps.map((task) => {
-                          const linkedRec = task.recipe_id ? recipes.find((r) => r.id === task.recipe_id) : null;
-                          return (
-                            <div key={task.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12 }}>
-                              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flex: 1 }}>
-                                <input
-                                  type="checkbox"
-                                  checked={task.completed}
-                                  onChange={() => togglePrepTask(task)}
-                                  style={{ width: 16, height: 16 }}
-                                />
-                                <span className={task.completed ? 'checked-strike' : ''}>
-                                  {task.target_time && <strong className="mono" style={{ fontSize: 11, marginRight: 6 }}>{task.target_time}</strong>}
-                                  {task.title}
-                                </span>
-                              </label>
-                              <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
-                                {linkedRec && (
-                                  <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => openRecipe(linkedRec)}>
-                                    Spec
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  className="nb-btn"
-                                  style={{ padding: '1px 6px', fontSize: 10 }}
-                                  title="Push to tomorrow"
-                                  onClick={() => movePrepTaskDate(task, 1)}
-                                >
-                                  +1d
-                                </button>
-                                <button type="button" className="nb-btn danger" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => deletePrepTask(task.id)}>
-                                  ✕
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* Quick-add Prep Task */}
-                    {!prepTableMissing && (
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <input
-                          className="nb-input"
-                          style={{ flex: '2 1 160px', padding: '4px 6px', fontSize: 12 }}
-                          value={prepTitleInputs[isoDate] || ''}
-                          onChange={(e) => setPrepTitleInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              addPrepTask(isoDate);
-                            }
-                          }}
-                          placeholder="Add prep (e.g. Breakfast egg bites, Yogurt, Defrost ragù)"
-                        />
-                        <input
-                          className="nb-input mono"
-                          style={{ width: 78, padding: '4px 6px', fontSize: 11 }}
-                          value={prepTimeInputs[isoDate] || ''}
-                          onChange={(e) => setPrepTimeInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
-                          placeholder="AM / 10:00"
-                        />
+                    {/* Collapsible Quick-add Meal */}
+                    {isMealFormOpen && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: 6, borderTop: '1px dashed var(--rule)' }}>
                         <select
                           className="nb-input"
-                          style={{ flex: '1 1 115px', padding: '4px 6px', fontSize: 11 }}
-                          value={prepRecipeInputs[isoDate] || ''}
-                          onChange={(e) => setPrepRecipeInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                          style={{ flex: '1 1 145px', padding: '5px 6px', fontSize: 12 }}
+                          value={dayRecipeChoice[isoDate] || ''}
+                          onChange={(e) => {
+                            setDayRecipeChoice((prev) => ({ ...prev, [isoDate]: e.target.value }));
+                            if (e.target.value) setOffMenuInputs((prev) => ({ ...prev, [isoDate]: '' }));
+                          }}
                         >
-                          <option value="">Link recipe (opt)</option>
+                          <option value="">Pick a recipe...</option>
                           {recipes.map((r) => (
                             <option key={r.id} value={r.id}>{r.title}</option>
                           ))}
                         </select>
-                        <button type="button" className="nb-btn" style={{ padding: '4px 9px', fontSize: 10 }} onClick={() => addPrepTask(isoDate)}>
-                          + Prep
+                        <input
+                          className="nb-input"
+                          style={{ flex: '1 1 135px', padding: '5px 8px', fontSize: 12 }}
+                          value={offMenuInputs[isoDate] || ''}
+                          onChange={(e) => {
+                            setOffMenuInputs((prev) => ({ ...prev, [isoDate]: e.target.value }));
+                            if (e.target.value) setDayRecipeChoice((prev) => ({ ...prev, [isoDate]: '' }));
+                          }}
+                          placeholder="...or off-menu"
+                        />
+                        <select
+                          className="nb-input"
+                          style={{ width: 135, padding: '5px 6px', fontSize: 12 }}
+                          value={chosenStreamId}
+                          onChange={(e) => setDayStreamChoice((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                        >
+                          {activeStreams.map((s) => (
+                            <option key={s.id} value={s.id}>{s.name} ({s.default_portions}p)</option>
+                          ))}
+                        </select>
+                        <button type="button" className="nb-btn primary" style={{ padding: '5px 10px' }} onClick={() => addDayPlanEntry(isoDate)}>
+                          + Add
                         </button>
                       </div>
                     )}
                   </div>
+
+                  {/* PREP TASKS SECTION — ONLY SHOWN WHEN TASKS EXIST OR + PREP IS OPEN */}
+                  {(dayPreps.length > 0 || isPrepFormOpen) && (
+                    <div className="prep-strip">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong className="stamped" style={{ fontSize: 10, color: 'var(--amber-ink)' }}>PREP TASKS</strong>
+                        {prepTableMissing && (
+                          <span className="mono" style={{ fontSize: 10, color: 'var(--danger)' }}>Run v4 SQL migration</span>
+                        )}
+                      </div>
+
+                      {dayPreps.length > 0 && (
+                        <div style={{ display: 'grid', gap: 5 }}>
+                          {dayPreps.map((task) => {
+                            const linkedRec = task.recipe_id ? recipes.find((r) => r.id === task.recipe_id) : null;
+                            return (
+                              <div key={task.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flex: 1 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={task.completed}
+                                    onChange={() => togglePrepTask(task)}
+                                    style={{ width: 16, height: 16 }}
+                                  />
+                                  <span className={task.completed ? 'checked-strike' : ''}>
+                                    {task.target_time && <strong className="mono" style={{ fontSize: 11, marginRight: 6 }}>{task.target_time}</strong>}
+                                    {task.title}
+                                  </span>
+                                </label>
+                                <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                  {linkedRec && (
+                                    <button type="button" className="nb-btn" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => openRecipe(linkedRec)}>
+                                      Spec
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="nb-btn"
+                                    style={{ padding: '1px 6px', fontSize: 10 }}
+                                    title="Push to tomorrow"
+                                    onClick={() => movePrepTaskDate(task, 1)}
+                                  >
+                                    +1d
+                                  </button>
+                                  <button type="button" className="nb-btn danger" style={{ padding: '1px 6px', fontSize: 10 }} onClick={() => deletePrepTask(task.id)}>
+                                    ✕
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Collapsible Quick-add Prep Task */}
+                      {!prepTableMissing && isPrepFormOpen && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', paddingTop: dayPreps.length > 0 ? 6 : 0, borderTop: dayPreps.length > 0 ? '1px dashed var(--rule)' : 'none' }}>
+                          <input
+                            className="nb-input"
+                            style={{ flex: '2 1 160px', padding: '4px 6px', fontSize: 12 }}
+                            value={prepTitleInputs[isoDate] || ''}
+                            onChange={(e) => setPrepTitleInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                addPrepTask(isoDate);
+                              }
+                            }}
+                            placeholder="Add prep (e.g. Breakfast egg bites, Yogurt, Defrost ragù)"
+                          />
+                          <input
+                            className="nb-input mono"
+                            style={{ width: 78, padding: '4px 6px', fontSize: 11 }}
+                            value={prepTimeInputs[isoDate] || ''}
+                            onChange={(e) => setPrepTimeInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                            placeholder="AM / 10:00"
+                          />
+                          <select
+                            className="nb-input"
+                            style={{ flex: '1 1 115px', padding: '4px 6px', fontSize: 11 }}
+                            value={prepRecipeInputs[isoDate] || ''}
+                            onChange={(e) => setPrepRecipeInputs((prev) => ({ ...prev, [isoDate]: e.target.value }))}
+                          >
+                            <option value="">Link recipe (opt)</option>
+                            {recipes.map((r) => (
+                              <option key={r.id} value={r.id}>{r.title}</option>
+                            ))}
+                          </select>
+                          <button type="button" className="nb-btn primary" style={{ padding: '4px 9px', fontSize: 10 }} onClick={() => addPrepTask(isoDate)}>
+                            + Add
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
