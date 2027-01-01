@@ -332,6 +332,8 @@ function parseUnitGroup(unit: string | null | undefined): { group: string; facto
   if (['kg', 'kilogram', 'kilograms', 'kilo', 'kilos'].includes(u)) return { group: 'mass', factor: 1000, label: 'kg' };
   if (['ml', 'millilitre', 'millilitres', 'milliliter', 'milliliters'].includes(u)) return { group: 'volume', factor: 1, label: 'ml' };
   if (['l', 'litre', 'litres', 'liter', 'liters'].includes(u)) return { group: 'volume', factor: 1000, label: 'L' };
+  if (['tsp', 'teaspoon', 'teaspoons'].includes(u)) return { group: 'volume', factor: 5, label: 'ml' };
+  if (['tbsp', 'tbs', 'tablespoon', 'tablespoons'].includes(u)) return { group: 'volume', factor: 15, label: 'ml' };
   const singular = u.endsWith('s') && u.length > 3 ? u.slice(0, -1) : u;
   return { group: `unit:${singular}`, factor: 1, label: singular };
 }
@@ -1468,12 +1470,18 @@ export function App() {
       const previouslyChecked = new Set(
         docket
           .filter((d) => d.week_start === shopFrom && d.checked)
-          .map((d) => normalizeKey(d.name, d.unit || ''))
+          .map((d) => normalizeIngredientForMatch(d.name) || d.name.trim().toLowerCase())
       );
 
       const merged = new Map<
         string,
-        { name: string; qty: number; unit: string; aisle: string; is_pantry: boolean; days: Set<string> }
+        {
+          name: string;
+          aisle: string;
+          is_pantry: boolean;
+          days: Set<string>;
+          unitTotals: Map<string, { group: string; baseQty: number; label: string }>;
+        }
       >();
 
       for (const entry of mealsInShopWindow) {
@@ -1483,21 +1491,47 @@ export function App() {
         const dayTag = formatShortDay(entry.plan_date);
 
         for (const ing of rec.ingredients || []) {
-          const key = normalizeKey(ing.name, ing.unit || '');
+          const cleanName = ing.name.trim();
+          if (!cleanName) continue;
+          const key = normalizeIngredientForMatch(cleanName) || cleanName.toLowerCase();
           const scaledQty = (Number(ing.qty) || 0) * scale;
-          const existing = merged.get(key);
-          if (existing) {
-            existing.qty += scaledQty;
-            existing.days.add(dayTag);
-          } else {
-            merged.set(key, {
-              name: ing.name.trim(),
-              qty: scaledQty,
-              unit: (ing.unit || '').trim(),
+          const unitInfo = parseUnitGroup(ing.unit);
+
+          let existing = merged.get(key);
+          if (!existing) {
+            existing = {
+              name: cleanName,
               aisle: ing.aisle || 'Other',
               is_pantry: Boolean(ing.is_pantry),
               days: new Set([dayTag]),
-            });
+              unitTotals: new Map(),
+            };
+            merged.set(key, existing);
+          } else {
+            existing.days.add(dayTag);
+            // Prefer shorter canonical display name (e.g. "butter" over "unsalted butter")
+            if (cleanName.length < existing.name.length) {
+              existing.name = cleanName;
+            }
+            if (existing.aisle === 'Other' && ing.aisle && ing.aisle !== 'Other') {
+              existing.aisle = ing.aisle;
+            }
+            if (!ing.is_pantry) {
+              existing.is_pantry = false;
+            }
+          }
+
+          if (scaledQty > 0) {
+            const prevUnit = existing.unitTotals.get(unitInfo.group);
+            if (prevUnit) {
+              prevUnit.baseQty += scaledQty * unitInfo.factor;
+            } else {
+              existing.unitTotals.set(unitInfo.group, {
+                group: unitInfo.group,
+                baseQty: scaledQty * unitInfo.factor,
+                label: unitInfo.label,
+              });
+            }
           }
         }
       }
@@ -1509,18 +1543,34 @@ export function App() {
         .eq('week_start', shopFrom)
         .eq('source', 'plan');
 
-      const rows = Array.from(merged.entries()).map(([key, item]) => ({
-        household_id: household.id,
-        week_start: shopFrom,
-        name: item.name,
-        qty: item.qty > 0 ? Math.round(item.qty * 10) / 10 : null,
-        unit: item.unit || null,
-        aisle: item.aisle,
-        is_pantry: item.is_pantry,
-        checked: previouslyChecked.has(key),
-        source: 'plan',
-        notes: Array.from(item.days).join(', '),
-      }));
+      const groupPriority = (g: string) => (g === 'mass' ? 1 : g === 'volume' ? 2 : g === 'count' ? 3 : 4);
+
+      const rows = Array.from(merged.entries()).map(([key, item]) => {
+        const totals = Array.from(item.unitTotals.values()).sort(
+          (a, b) => groupPriority(a.group) - groupPriority(b.group)
+        );
+        const primary = totals[0] ? formatBaseQty(totals[0].baseQty, totals[0].group, totals[0].label) : null;
+        const extras = totals
+          .slice(1)
+          .map((t) => formatBaseQty(t.baseQty, t.group, t.label).text)
+          .filter(Boolean);
+
+        const dayStr = Array.from(item.days).join(', ');
+        const noteParts = [dayStr, extras.length ? `+ ${extras.join(' + ')}` : ''].filter(Boolean);
+
+        return {
+          household_id: household.id,
+          week_start: shopFrom,
+          name: item.name,
+          qty: primary ? primary.qty : null,
+          unit: primary ? primary.unit : null,
+          aisle: item.aisle,
+          is_pantry: item.is_pantry,
+          checked: previouslyChecked.has(key),
+          source: 'plan',
+          notes: noteParts.join(' · '),
+        };
+      });
 
       if (rows.length > 0) {
         const { error: insErr } = await supabase.from('docket_items').insert(rows);
@@ -1531,6 +1581,7 @@ export function App() {
         }
       }
 
+      setDocketEstimate(null);
       await loadHouseholdAndData(session!.user.id);
       setStatusMsg(
         rows.length > 0
